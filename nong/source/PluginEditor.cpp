@@ -78,43 +78,228 @@ struct Look : juce::LookAndFeel_V4
 
 // ---------- 小元件 ----------
 
+// 會吸附的旋鈕：Pitch 吸在整數半音；Speed 靠近整數和 0.5 時吸過去。按住 Alt 拖 = 不吸。
+struct SnapSlider : juce::Slider
+{
+    int snap = 0;   // 0 不吸、1 整數、2 靠近整數或 .5 才吸
+    std::function<void()> onRightClick;
+    double snapValue (double v, DragMode mode) override
+    {
+        if (snap == 0 || mode == notDragging || juce::ModifierKeys::currentModifiers.isAltDown()) return v;
+        if (snap == 1) return std::round (v);
+        const double n = std::round (v * 2.0) / 2.0;
+        return std::abs (v - n) < 0.07 ? n : v;
+    }
+    void mouseDown (const juce::MouseEvent& e) override { if (e.mods.isPopupMenu() && onRightClick) { onRightClick(); return; } juce::Slider::mouseDown (e); }
+    void mouseUp (const juce::MouseEvent& e) override { if (! e.mods.isPopupMenu()) juce::Slider::mouseUp (e); }
+    void mouseDrag (const juce::MouseEvent& e) override { if (! e.mods.isPopupMenu()) juce::Slider::mouseDrag (e); }
+};
+
 struct Knob : juce::Component
 {
-    Knob (APVTS& s, const juce::String& id, const juce::String& nameIn, juce::Colour colour) : name (nameIn)
+    Knob (APVTS& s, const juce::String& id, const juce::String& nameIn, juce::Colour colour) : name (nameIn), paramId (id)
     {
         slider.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
         slider.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
         slider.setColour (juce::Slider::rotarySliderFillColourId, colour);
         addAndMakeVisible (slider);
-        label.setText (name, juce::dontSendNotification);
-        label.setJustificationType (juce::Justification::centred);
-        label.setInterceptsMouseClicks (false, false);
-        addAndMakeVisible (label);
+        for (auto* l : { &label, &value })
+        {
+            l->setJustificationType (juce::Justification::centred);
+            l->setInterceptsMouseClicks (false, false);
+            l->setMinimumHorizontalScale (0.7f);
+            addAndMakeVisible (*l);
+        }
+        value.setColour (juce::Label::textColourId, kText);
         att = std::make_unique<APVTS::SliderAttachment> (s, id, slider);
-        // 轉的時候，名字的位置改顯示數值
-        slider.onDragStart = [this] { showing = true; refresh(); };
-        slider.onDragEnd = [this] { showing = false; refresh(); };
         slider.onValueChange = [this] { refresh(); };
+        slider.snap = id.endsWith ("_pitch") ? 1 : id.endsWith ("_speed") ? 2 : 0;
+        slider.onRightClick = [this] { typeValue(); };
+        refresh();
     }
+
+    // 把旋鈕上顯示的字讀成一個數字（1.2 kHz → 1200、50 L → -50、-inf → 很小）
+    static double shown (const juce::String& text)
+    {
+        const auto t = text.trim().toLowerCase();
+        if (t.contains ("inf")) return -1.0e9;
+        double v = t.getDoubleValue();
+        if (t.contains ("k")) v *= 1000.0;
+        if (t.endsWith ("l") && ! t.contains ("x")) v = -std::abs (v);
+        return v;
+    }
+
+    // 右鍵：直接打數字。打的是旋鈕上顯示的那個單位（%、st、Hz、dB…），單位不用打。
+    void typeValue()
+    {
+        entry = std::make_unique<juce::TextEditor>();
+        entry->setJustification (juce::Justification::centred);
+        entry->setFont (juce::Font (juce::FontOptions (12.0f)));
+        entry->setText (slider.getTextFromValue (slider.getValue()).upToFirstOccurrenceOf (" ", false, false), false);
+        addAndMakeVisible (*entry);
+        entry->setBounds (getLocalBounds().removeFromBottom (twoLines() ? 28 : 16).withSizeKeepingCentre (juce::jmax (56, getWidth() - 8), 18));
+        entry->selectAll();
+        entry->grabKeyboardFocus();
+        juce::Component::SafePointer<Knob> safe (this);
+        auto close = [safe] { juce::MessageManager::callAsync ([safe] { if (safe != nullptr) safe->entry.reset(); }); };
+        entry->onEscapeKey = close;
+        entry->onFocusLost = close;
+        entry->onReturnKey = [this, close] { setFromText (entry->getText()); close(); };
+    }
+
+    void setFromText (const juce::String& text)
+    {
+        if (! text.containsAnyOf ("0123456789")) return;
+        // 找出哪個旋鈕位置顯示出來的數字最接近打的數字（各種單位都通用）
+        const double want = shown (text);
+        const bool up = shown (slider.getTextFromValue (slider.getMaximum())) >= shown (slider.getTextFromValue (slider.getMinimum()));
+        double lo = 0.0, hi = 1.0;
+        for (int k = 0; k < 40; ++k)
+        {
+            const double mid = 0.5 * (lo + hi);
+            const double got = shown (slider.getTextFromValue (slider.proportionOfLengthToValue (mid)));
+            if ((got < want) == up) lo = mid; else hi = mid;
+        }
+        slider.setValue (slider.proportionOfLengthToValue (0.5 * (lo + hi)), juce::sendNotificationSync);
+    }
+
+    // 夠高的旋鈕：名字和數值各一行，數值一直在。矮的旋鈕只有一行：平常是名字，滑鼠移上去或轉的時候變成數值。
+    bool twoLines() const { return getHeight() >= 70; }
 
     void refresh()
     {
-        label.setText (showing ? slider.getTextFromValue (slider.getValue()) : name, juce::dontSendNotification);
-        label.setColour (juce::Label::textColourId, showing ? kText : kDim);
+        const auto text = slider.getTextFromValue (slider.getValue());
+        if (twoLines())
+        {
+            label.setText (name, juce::dontSendNotification);
+            label.setColour (juce::Label::textColourId, kDim);
+            value.setText (text, juce::dontSendNotification);
+        }
+        else
+        {
+            label.setText (showing ? text : name, juce::dontSendNotification);
+            label.setColour (juce::Label::textColourId, showing ? kText : kDim);
+        }
+    }
+
+    void tick()
+    {
+        const bool h = slider.isMouseOverOrDragging();
+        if (h != showing) { showing = h; refresh(); }
     }
 
     void resized() override
     {
         auto r = getLocalBounds();
         label.setBounds (r.removeFromBottom (14));
+        value.setVisible (twoLines());
+        if (twoLines()) value.setBounds (r.removeFromBottom (13));
         slider.setBounds (r);
+        refresh();
     }
 
-    juce::String name;
-    juce::Slider slider;
-    juce::Label label;
+    // ---- LFO ----
+    // 有一格 LFO 正在等人點旋鈕時：旋鈕先不能轉，點下去 = 把那一格指到這顆旋鈕
+    void setArmed (bool a)
+    {
+        if (a == armed) return;
+        armed = a;
+        slider.setInterceptsMouseClicks (! a, ! a);
+        repaint();
+    }
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (armed && target != MNone && onPick) onPick (*this, e.mods.isAltDown());
+    }
+
+    // amount = 所有推它的 LFO 加起來最多推多遠；now = 現在被推了多少
+    void setMod (bool on, float amount, float now, juce::Colour c)
+    {
+        if (! on && ! modOn) return;
+        modOn = on;
+        modCol = c;
+        const float base = (float) slider.getValue();
+        auto prop = [&] (float v) { return (float) slider.valueToProportionOfLength (juce::jlimit (slider.getMinimum(), slider.getMaximum(), (double) v)); };
+        modCur = prop (modValue (target, base, now));
+        modLo = target == MPhase ? modCur : prop (modValue (target, base, -amount));
+        modHi = target == MPhase ? modCur : prop (modValue (target, base, amount));
+        repaint();
+    }
+
+    void paintOverChildren (juce::Graphics& g) override
+    {
+        const bool pick = armed && target != MNone;
+        if (! modOn && ! pick) return;
+        const auto b = slider.getBounds().toFloat().reduced (3.0f);
+        const float r = juce::jmin (b.getWidth(), b.getHeight()) * 0.5f;
+        const auto c = b.getCentre();
+        const auto rp = slider.getRotaryParameters();
+        const float a0 = rp.startAngleRadians, a1 = rp.endAngleRadians;
+        if (pick)
+        {
+            g.setColour (juce::Colours::white.withAlpha (0.85f));
+            g.drawEllipse (c.x - r - 2.0f, c.y - r - 2.0f, 2.0f * r + 4.0f, 2.0f * r + 4.0f, 1.2f);
+        }
+        if (modOn)
+        {
+            const float rr = r - 5.5f;
+            juce::Path arc;
+            arc.addCentredArc (c.x, c.y, rr, rr, 0.0f, a0 + juce::jmin (modLo, modHi) * (a1 - a0), a0 + juce::jmax (modLo, modHi) * (a1 - a0), true);
+            g.setColour (modCol.withAlpha (0.8f));
+            g.strokePath (arc, juce::PathStrokeType (2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            const float a = a0 + modCur * (a1 - a0);
+            g.setColour (modCol.brighter (0.4f));
+            g.fillEllipse (c.x + rr * std::sin (a) - 3.0f, c.y - rr * std::cos (a) - 3.0f, 6.0f, 6.0f);
+        }
+    }
+
+    juce::String name, paramId;
+    SnapSlider slider;
+    juce::Label label, value;
+    std::unique_ptr<juce::TextEditor> entry;
     bool showing = false;
+    int target = MNone, track = -1;          // 這顆旋鈕是 LFO 的哪個去處（介面建好之後才填）
+    bool armed = false, modOn = false;
+    float modLo = 0.0f, modHi = 0.0f, modCur = 0.0f;
+    juce::Colour modCol;
+    std::function<void (Knob&, bool)> onPick;
     std::unique_ptr<APVTS::SliderAttachment> att;
+};
+
+// Hz ｜ Sync 兩顆並排的鈕（一個參數：開 = 跟拍子，關 = 自己跑，單位 Hz）
+struct ModeSwitch : juce::Component
+{
+    ModeSwitch (APVTS& s, const juce::String& id) : att (*s.getParameter (id), [this] (float v) { set (v > 0.5f); })
+    {
+        hz.setButtonText ("Hz");
+        sync.setButtonText ("Sync");
+        hz.setConnectedEdges (juce::Button::ConnectedOnRight);
+        sync.setConnectedEdges (juce::Button::ConnectedOnLeft);
+        hz.onClick = [this] { att.setValueAsCompleteGesture (0.0f); };
+        sync.onClick = [this] { att.setValueAsCompleteGesture (1.0f); };
+        addAndMakeVisible (hz);
+        addAndMakeVisible (sync);
+        att.sendInitialUpdate();
+    }
+
+    void set (bool on)
+    {
+        isSync = on;
+        hz.setToggleState (! on, juce::dontSendNotification);
+        sync.setToggleState (on, juce::dontSendNotification);
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds();
+        hz.setBounds (r.removeFromLeft (r.getWidth() * 2 / 5));
+        sync.setBounds (r);
+    }
+
+    bool isSync = true;
+    juce::TextButton hz, sync;
+    juce::ParameterAttachment att;
 };
 
 struct Choice : juce::Component
@@ -185,7 +370,7 @@ struct PlayButton : juce::Button
             g.fillRect (icon.withLeft (icon.getRight() - w));
         }
         g.setFont (juce::Font (juce::FontOptions (13.0f, juce::Font::bold)));
-        g.drawText (on ? u8 ("播放中") : u8 ("已暫停"), b, juce::Justification::centredLeft);
+        g.drawText (on ? "Playing" : "Paused", b, juce::Justification::centredLeft);
     }
 
     std::unique_ptr<APVTS::ButtonAttachment> att;
@@ -241,9 +426,9 @@ struct FilterPad : juce::Component
         if (ty == FiltOff)
         {
             g.setColour (kDim);
-            g.drawText (u8 ("濾波器 關"), a.translated (0.0f, -7.0f), juce::Justification::centred);
+            g.drawText ("Filter off", a.translated (0.0f, -7.0f), juce::Justification::centred);
             g.setColour (kDim.withAlpha (0.6f));
-            g.drawText (u8 ("點一下選種類"), a.translated (0.0f, 8.0f), juce::Justification::centred);
+            g.drawText ("click to choose", a.translated (0.0f, 8.0f), juce::Justification::centred);
             return;
         }
 
@@ -314,6 +499,7 @@ struct FilterPad : juce::Component
     void mouseDown (const juce::MouseEvent& e) override
     {
         dragging = false;
+        if (proc.mapLfo >= 0) { proc.assignMod (MFiltFreq, e.mods.isAltDown() ? track : -1); return; }
         if (e.mods.isPopupMenu() || type() == FiltOff) { menu(); return; }
         dragging = true;
         startQ = getParam (pQ);
@@ -348,22 +534,43 @@ struct FilterPad : juce::Component
 struct Lane : juce::Component, juce::FileDragAndDropTarget
 {
     Lane (NongProcessor& p, int trackIn) : proc (p), track (trackIn), col (trackColour (trackIn)),
-        mute (p.apvts, ids::tr (trackIn, "mute"), "M", juce::Colour (0xffd9655b)), pad (p, trackIn)
+        mute (p.apvts, ids::tr (trackIn, "mute"), "M", juce::Colour (0xffd9655b)),
+        liveBtn (p.apvts, ids::tr (trackIn, "live"), "IN", trackColour (trackIn)), pad (p, trackIn),
+        rec (p.apvts, "recOn", "REC", juce::Colour (0xffe0483e)), quant (p.apvts, "recQuant", "BAR", juce::Colour (0xffd8d8d8))
     {
+        quant.setTooltip ("On: after you click LOCKED, the tape keeps recording until the next bar line, so it starts on a bar. Off: locks the instant you click");
+        addChildComponent (quant);
+        // 錄音帶的兩個控制（四條軌道共用同一卷，所以每條 Audio In 的軌道上都是同一顆）
+        if (auto* c = dynamic_cast<juce::AudioParameterChoice*> (p.apvts.getParameter ("recBars")))
+            for (int k = 0; k < c->choices.size(); ++k) bars.addItem (c->choices[k] + (k < 3 ? " bar" : " bars"), k + 1);
+        barsAtt = std::make_unique<APVTS::ComboBoxAttachment> (p.apvts, "recBars", bars);
+        rec.setTooltip ("REC = the tape keeps the last few bars of the audio coming in, new over old. Click to LOCK: the tape stops changing and you can play with what is on it");
+        bars.setTooltip ("How many bars the tape holds (takes effect while recording)");
+        addChildComponent (rec);
+        addChildComponent (bars);
+        for (auto* b : { &linkBtn, &snapBtn }) { b->setClickingTogglesState (true); addAndMakeVisible (b); }
+        linkBtn.setButtonText ("LINK"); snapBtn.setButtonText ("SNAP");
+        linkBtn.setTooltip ("Link: moving or resizing the window on one track moves all four by the same amount");
+        snapBtn.setTooltip ("Snap: the window's edges land on beats of Live's tempo (counted from the start of the file or tape)");
+        linkBtn.onClick = [this] { proc.winLink = linkBtn.getToggleState(); proc.touched(); };
+        snapBtn.onClick = [this] { proc.winSnap = snapBtn.getToggleState(); proc.touched(); };
         addAndMakeVisible (pad);
+        addAndMakeVisible (liveBtn);
+        liveBtn.setTooltip ("Audio In: this track plays the audio routed into Nong from Live instead of a file");
+        mute.setTooltip ("Mute");
         pStart = p.apvts.getParameter (ids::tr (track, "start"));
         pLen = p.apvts.getParameter (ids::tr (track, "length"));
         addAndMakeVisible (mute);
 
         auto knob = [&] (const char* id, const char* name) { knobs.add (new Knob (p.apvts, ids::tr (track, id), u8 (name), col)); addAndMakeVisible (knobs.getLast()); };
-        knob ("gain", "音量"); knob ("pan", "左右"); knob ("pitch", "音高"); knob ("speed", "速度"); knob ("count", "格數"); knob ("phase", "相位");
-        knob ("lfoPhase", "LFO相位"); knob ("lfoPos", "→位置"); knob ("lfoLen", "→長度"); knob ("lfoSpeed", "→速度"); knob ("lfoFilt", "→濾波");
-        filtType = std::make_unique<Choice> (p.apvts, ids::tr (track, "filtType"), u8 ("濾波器"));
+        knob ("gain", "Volume"); knob ("pan", "Pan"); knob ("pitch", "Pitch"); knob ("speed", "Speed"); knob ("count", "Count"); knob ("phase", "Phase");
+        filtType = std::make_unique<Choice> (p.apvts, ids::tr (track, "filtType"), "Filter");
         addAndMakeVisible (*filtType);
-        lfoRate = std::make_unique<Choice> (p.apvts, ids::tr (track, "lfoRate"), u8 ("LFO小節"));
-        lfoWave = std::make_unique<Choice> (p.apvts, ids::tr (track, "lfoWave"), u8 ("LFO波形"));
-        addAndMakeVisible (*lfoRate);
-        addAndMakeVisible (*lfoWave);
+        // 長出新頻率的效果器：把窄的素材撐開再丟進混合
+        fxType = std::make_unique<Choice> (p.apvts, ids::tr (track, "fxType"), "Colour");
+        addAndMakeVisible (*fxType);
+        fxType->box.setTooltip ("Adds new frequencies to this track before the filter and the handoff, so a narrow sound has something to give in every band. Drive / Fold = harmonics, Octave = an octave up, Sub = an octave down, Shift = the whole spectrum moved up by a fixed Hz, Ring = ring modulation");
+        knob ("fxAmt", "Amount"); knob ("fxMix", "Mix");
     }
 
     void resized() override
@@ -371,18 +578,43 @@ struct Lane : juce::Component, juce::FileDragAndDropTarget
         auto r = getLocalBounds().reduced (4);
         auto left = r.removeFromLeft (28);
         mute.setBounds (left.removeFromBottom (22).reduced (2, 0));
+        left.removeFromBottom (4);
+        liveBtn.setBounds (left.removeFromBottom (22).reduced (1, 0));
         pad.setBounds (r.removeFromRight (132).reduced (0, 1));
-        auto right = r.removeFromRight (434);
+        auto right = r.removeFromRight (392 + 156);
         wave = r.reduced (4, 0);
+        auto tools = wave.reduced (5, 4).removeFromTop (18).removeFromRight (196);
+        bars.setBounds (tools.removeFromRight (76));
+        tools.removeFromRight (4);
+        quant.setBounds (tools.removeFromRight (40));
+        tools.removeFromRight (4);
+        rec.setBounds (tools);
+        auto more = wave.reduced (5, 4).removeFromTop (18).withTrimmedRight (200).removeFromRight (88);
+        snapBtn.setBounds (more.removeFromRight (42));
+        more.removeFromRight (4);
+        linkBtn.setBounds (more);
 
-        // 上排：這條軌道自己；下排：它的 LFO。最右邊一欄是濾波器的（種類、LFO 推多少），緊貼著濾波器面板
-        auto row1 = right.removeFromTop (right.getHeight() / 2);
-        const int w = right.getWidth() / 7;
-        for (int i = 0; i < 6; ++i) knobs[i]->setBounds (row1.removeFromLeft (w).reduced (3, 1));
-        filtType->setBounds (row1.removeFromLeft (w).reduced (0, 6));
-        lfoRate->setBounds (right.removeFromLeft (w).reduced (0, 6));
-        lfoWave->setBounds (right.removeFromLeft (w).reduced (0, 6));
-        for (int i = 6; i < 11; ++i) knobs[i]->setBounds (right.removeFromLeft (w).reduced (3, 1));
+        // 一排：這條軌道自己的六顆，最右邊是濾波器的種類（緊貼著濾波器面板）。LFO 在下面那一條，四軌共用。
+        const int w = 56, wf = 52;
+        for (int k = 0; k < 6; ++k) knobs[k]->setBounds (right.removeFromLeft (w).reduced (3, 1));
+        fxType->setBounds (right.removeFromLeft (wf + 4));
+        knobs[6]->setBounds (right.removeFromLeft (wf - 2).reduced (2, 1));
+        knobs[7]->setBounds (right.removeFromLeft (wf - 2).reduced (2, 1));
+        filtType->setBounds (right);
+    }
+
+    void tick()
+    {
+        const bool live = proc.isLive (track);
+        const bool any = hasContent();
+        linkBtn.setVisible (any); snapBtn.setVisible (any);
+        if (linkBtn.getToggleState() != proc.winLink) linkBtn.setToggleState (proc.winLink, juce::dontSendNotification);
+        if (snapBtn.getToggleState() != proc.winSnap) snapBtn.setToggleState (proc.winSnap, juce::dontSendNotification);
+        rec.setVisible (live);
+        bars.setVisible (live);
+        quant.setVisible (live);
+        const auto text = proc.engine.view.liveWait.load() ? "WAIT" : rec.getToggleState() && proc.engine.view.liveRec.load() ? "REC" : rec.getToggleState() && proc.engine.view.tapeGen.load() == 0 ? "REC" : rec.getToggleState() ? "FROZEN" : "LOCKED";
+        if (rec.getButtonText() != text) rec.setButtonText (text);
     }
 
     float xOf (double norm) const { return (float) (wave.getX() + (norm - viewA) / (viewB - viewA) * wave.getWidth()); }
@@ -437,19 +669,45 @@ struct Lane : juce::Component, juce::FileDragAndDropTarget
         g.fillRoundedRectangle (wave.toFloat(), 4.0f);
 
         auto sample = proc.getSample (track);
+        const bool live = proc.isLive (track);
         g.setFont (juce::Font (juce::FontOptions (13.0f)));
-        if (sample == nullptr)
+        if (! live && sample == nullptr)
         {
             const auto miss = proc.getMissingPath (track);
-            if (proc.isLoading (track)) { g.setColour (kDim); g.drawText (u8 ("載入中…"), wave, juce::Justification::centred); }
-            else if (miss.isNotEmpty()) { g.setColour (juce::Colour (0xffe05a4f)); g.drawText (u8 ("找不到：") + miss, wave.reduced (8), juce::Justification::centred); }
-            else { g.setColour (kDim); g.drawText (u8 ("把音檔拖進來（或點兩下選檔）"), wave, juce::Justification::centred); }
+            if (proc.isLoading (track)) { g.setColour (kDim); g.drawText ("Loading...", wave, juce::Justification::centred); }
+            else if (miss.isNotEmpty()) { g.setColour (juce::Colour (0xffe05a4f)); g.drawText ("Missing: " + miss, wave.reduced (8), juce::Justification::centred); }
+            else { g.setColour (kDim); g.drawText ("Drop an audio file here (or double-click)   /   press IN to use audio from Live", wave, juce::Justification::centred); }
             return;
         }
 
-        if (cachedSample != sample.get() || cA != viewA || cB != viewB || waveImg.getWidth() != wave.getWidth() || waveImg.getHeight() != wave.getHeight())
-            renderWave (*sample);
-        g.drawImageAt (waveImg, wave.getX(), wave.getY());
+        if (live)
+        {
+            // 錄音帶：最近這幾小節，右邊 = 最新。在錄的時候一直往左流，鎖住就停在那裡。
+            const auto& lv = proc.engine.view;
+            const int per = kLiveLen / kLiveCols;
+            const long long newest = lv.liveWritten.load() / per;
+            const double spanCols = juce::jmax (1.0, (double) lv.liveSpan.load() / per);
+            const float mid = (float) wave.getCentreY(), sc = 0.9f * wave.getHeight() * 0.5f;
+            g.setColour (col.withAlpha (0.75f));
+            for (int x = 0; x < wave.getWidth(); ++x)
+            {
+                const double n0 = viewA + (viewB - viewA) * x / wave.getWidth(), n1 = viewA + (viewB - viewA) * (x + 1) / wave.getWidth();
+                const long long c0 = newest - (long long) std::ceil ((1.0 - n0) * spanCols);
+                const long long c1 = juce::jlimit (c0, c0 + 64, newest - 1 - (long long) ((1.0 - n1) * spanCols));
+                float lo = 1.0f, hi = -1.0f;
+                for (long long c = c0; c <= c1; ++c)
+                    if (c >= 0 && c < newest) { lo = juce::jmin (lo, lv.liveMn[c & (kLiveCols - 1)]); hi = juce::jmax (hi, lv.liveMx[c & (kLiveCols - 1)]); }
+                if (hi < lo) continue;
+                lo = juce::jlimit (-1.0f, 1.0f, lo); hi = juce::jlimit (-1.0f, 1.0f, hi);
+                g.drawVerticalLine (wave.getX() + x, mid - hi * sc, juce::jmax (mid - lo * sc, mid - hi * sc + 1.0f));
+            }
+        }
+        else
+        {
+            if (cachedSample != sample.get() || cA != viewA || cB != viewB || waveImg.getWidth() != wave.getWidth() || waveImg.getHeight() != wave.getHeight())
+                renderWave (*sample);
+            g.drawImageAt (waveImg, wave.getX(), wave.getY());
+        }
 
         juce::Graphics::ScopedSaveState save (g);
         g.reduceClipRegion (wave);
@@ -490,29 +748,92 @@ struct Lane : juce::Component, juce::FileDragAndDropTarget
         g.fillRect (xOf (v.playhead[track].load()) - 0.5f, (float) wave.getY(), 1.5f, (float) wave.getHeight());
 
         // 檔名與長度
+        g.setFont (juce::Font (juce::FontOptions (11.0f)));
+        if (live)
+        {
+            const double sr = proc.getSampleRate() > 1000.0 ? proc.getSampleRate() : 48000.0, secs = (double) v.liveSpan.load() / sr;
+            const bool recNow = v.liveRec.load();
+            g.setColour (kText.withAlpha (0.85f));
+            g.drawText (recNow ? (v.liveWait.load() ? "AUDIO IN  (locking at the next bar...)" : "AUDIO IN  (recording, right edge = now)")
+                               : proc.tapeSaved() ? "AUDIO IN  (locked, saved as " + proc.tapeFileName() + ")" : juce::String ("AUDIO IN  (locked, will be saved when you save the set)"),
+                        wave.reduced (6, 3), juce::Justification::topLeft);
+            g.setColour (kDim);
+            g.drawText ("tape " + juce::String (secs, 1) + " s   window " + juce::String (ln * secs, ln * secs < 10.0 ? 2 : 1) + " s, ends "
+                        + juce::String (juce::jmax (0.0, 1.0 - st - ln) * secs, 2) + (recNow ? " s ago" : " s before the end"), wave.reduced (6, 3), juce::Justification::bottomLeft);
+            paintMem (g);
+            return;
+        }
         const double secs = sample->buf.getNumSamples() / sample->sampleRate;
         g.setColour (kText.withAlpha (0.85f));
-        g.setFont (juce::Font (juce::FontOptions (11.0f)));
         g.drawText (sample->file.getFileNameWithoutExtension(), wave.reduced (6, 3), juce::Justification::topLeft);
         g.setColour (kDim);
-        g.drawText (juce::String::formatted ("%d:%02d", (int) secs / 60, (int) secs % 60) + u8 ("　窗 ") + juce::String (ln * secs, ln * secs < 10.0 ? 2 : 1) + " s",
+        g.drawText (juce::String::formatted ("%d:%02d", (int) secs / 60, (int) secs % 60) + "   window " + juce::String (ln * secs, ln * secs < 10.0 ? 2 : 1) + " s",
                     wave.reduced (6, 3), juce::Justification::bottomLeft);
+        paintMem (g);
+    }
+
+    void paintMem (juce::Graphics& g)
+    {
+        g.setFont (juce::Font (juce::FontOptions (10.0f, juce::Font::bold)));
+        for (int k = 0; k < 4; ++k)
+        {
+            const auto r = memRect (k).toFloat();
+            const bool used = proc.winMem[track][k][0] >= 0.0f;
+            g.setColour (used ? col.withAlpha (0.85f) : kBg.withAlpha (0.6f));
+            g.fillRoundedRectangle (r, 3.0f);
+            g.setColour (used ? kBg : kDim);
+            g.drawText (juce::String::charToString ((juce::juce_wchar) ('A' + k)), r, juce::Justification::centred);
+        }
     }
 
     // ----- 滑鼠 -----
     enum Drag { None, Move, Left, Right, Draw };
+    bool hasContent() const { return proc.isLive (track) || proc.getSample (track) != nullptr; }
 
-    void setWindow (double start, double len)
+    // 一拍在這條軌道上佔多少（0..1）。算不出來 = 0
+    double beatNorm() const
     {
+        double secs = 0.0;
+        if (proc.isLive (track)) secs = (double) proc.engine.view.liveSpan.load() / juce::jmax (1.0, proc.sampleRateNow());
+        else if (auto s = proc.getSample (track)) secs = s->buf.getNumSamples() / s->sampleRate;
+        return secs > 0.0 ? 60.0 / juce::jmax (20.0, (double) proc.bpmNow.load()) / secs : 0.0;
+    }
+
+    void setWindow (double start, double len, bool snapStart = true, bool snapEnd = true)
+    {
+        const double oldStart = getParam (pStart), oldLen = getParam (pLen);
         len = juce::jlimit (0.0005, 1.0, len);
         start = juce::jlimit (0.0, 1.0 - len, start);
+        if (const double b = beatNorm(); proc.winSnap && b > 0.0)
+        {   // 吸附：畫面上一拍太窄就吸整小節，夠寬就吸到十六分音符
+            const double px = b / (viewB - viewA) * wave.getWidth();
+            const double grid = px < 6.0 ? b * 4.0 : px > 120.0 ? b * 0.25 : b;
+            double end = start + len;
+            if (snapStart) start = std::round (start / grid) * grid;
+            if (snapEnd) end = std::round (end / grid) * grid;
+            if (snapStart && ! snapEnd) end = start + len;          // 整個搬：長度不變
+            len = juce::jlimit (juce::jmin (grid, 1.0), 1.0, end - start);
+            start = juce::jlimit (0.0, 1.0 - len, start);
+        }
         setParam (pLen, len);
         setParam (pStart, start);
+        if (proc.winLink)   // 連動：其他三條搬一樣多、長度變一樣的倍數
+            for (int t = 0; t < kTracks; ++t)
+            {
+                if (t == track || ! (proc.isLive (t) || proc.getSample (t) != nullptr)) continue;
+                auto* os = proc.apvts.getParameter (ids::tr (t, "start")); auto* ol = proc.apvts.getParameter (ids::tr (t, "length"));
+                const double nl = juce::jlimit (0.0005, 1.0, getParam (ol) * len / juce::jmax (1.0e-6, oldLen));
+                setParam (ol, nl);
+                setParam (os, juce::jlimit (0.0, 1.0 - nl, getParam (os) + start - oldStart));
+            }
     }
+
+    // 記憶點：波形右下角四個小格。點 = 跳過去；Shift-點 = 把現在的窗存進去；Alt-點 = 清掉
+    juce::Rectangle<int> memRect (int k) const { return { wave.getRight() - 6 - (4 - k) * 20, wave.getBottom() - 20, 17, 15 }; }
 
     void mouseMove (const juce::MouseEvent& e) override
     {
-        if (! wave.contains (e.getPosition()) || proc.getSample (track) == nullptr) { setMouseCursor (juce::MouseCursor::NormalCursor); return; }
+        if (! wave.contains (e.getPosition()) || ! hasContent()) { setMouseCursor (juce::MouseCursor::NormalCursor); return; }
         const double st = getParam (pStart), ln = getParam (pLen);
         const float x = (float) e.x;
         if (std::abs (x - xOf (st)) < 6.0f || std::abs (x - xOf (st + ln)) < 6.0f) setMouseCursor (juce::MouseCursor::LeftRightResizeCursor);
@@ -523,8 +844,21 @@ struct Lane : juce::Component, juce::FileDragAndDropTarget
     {
         drag = None;
         if (! wave.contains (e.getPosition())) return;
+        // 有一格 LFO 在等：點波形 = 推窗的位置（按著 Shift = 推窗的長度）
+        if (proc.mapLfo >= 0) { proc.assignMod (e.mods.isShiftDown() ? MLength : MStart, e.mods.isAltDown() ? track : -1); return; }
         if (e.mods.isPopupMenu()) { menu(); return; }
-        if (proc.getSample (track) == nullptr) return;
+        if (! hasContent()) return;
+        for (int k = 0; k < 4; ++k)
+            if (memRect (k).contains (e.getPosition()))
+            {
+                auto& m = proc.winMem[track][k];
+                if (e.mods.isAltDown()) m[0] = -1.0f;
+                else if (e.mods.isShiftDown() || m[0] < 0.0f) { m[0] = (float) getParam (pStart); m[1] = (float) getParam (pLen); }
+                else { const bool sn = proc.winSnap; proc.winSnap = false; setWindow (m[0], m[1]); proc.winSnap = sn; }
+                proc.touched();
+                repaint();
+                return;
+            }
 
         const double st = getParam (pStart), ln = getParam (pLen), n = normAt ((float) e.x);
         const float x = (float) e.x;
@@ -546,7 +880,7 @@ struct Lane : juce::Component, juce::FileDragAndDropTarget
     {
         if (drag == None) return;
         const double n = juce::jlimit (0.0, 1.0, normAt ((float) e.x)), ln = getParam (pLen);
-        if (drag == Move) setWindow (n - anchor, ln);
+        if (drag == Move) setWindow (n - anchor, ln, true, false);
         else if (drag == Left) { const double s = juce::jmin (n, anchor - 0.0005); setWindow (s, anchor - s); }
         else if (drag == Right) setWindow (anchor, n - anchor);
         else if (drag == Draw) setWindow (juce::jmin (n, anchor), std::abs (n - anchor));
@@ -560,7 +894,7 @@ struct Lane : juce::Component, juce::FileDragAndDropTarget
 
     void mouseDoubleClick (const juce::MouseEvent& e) override
     {
-        if (wave.contains (e.getPosition()) && proc.getSample (track) == nullptr) choose();
+        if (wave.contains (e.getPosition()) && ! hasContent()) choose();
     }
 
     void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
@@ -577,10 +911,10 @@ struct Lane : juce::Component, juce::FileDragAndDropTarget
     void menu()
     {
         juce::PopupMenu m;
-        m.addItem (1, u8 ("選音檔…"));
-        m.addItem (2, u8 ("顯示整個檔"));
-        m.addItem (3, u8 ("放大到窗"), proc.getSample (track) != nullptr);
-        m.addItem (4, u8 ("清除這條軌道"), proc.getSample (track) != nullptr);
+        m.addItem (1, "Choose audio file...");
+        m.addItem (2, "Show whole file");
+        m.addItem (3, "Zoom to window", hasContent());
+        m.addItem (4, "Clear this track", proc.getSample (track) != nullptr);
         m.showMenuAsync ({}, [this] (int r)
         {
             if (r == 1) choose();
@@ -590,18 +924,18 @@ struct Lane : juce::Component, juce::FileDragAndDropTarget
                 const double st = getParam (pStart), ln = getParam (pLen), pad = ln * 0.5;
                 viewA = juce::jmax (0.0, st - pad); viewB = juce::jmin (1.0, st + ln + pad);
             }
-            else if (r == 4) proc.clearTrack (track);
+            else if (r == 4) { proc.clearTrack (track); proc.touched(); }
             repaint();
         });
     }
 
     void choose()
     {
-        chooser = std::make_unique<juce::FileChooser> (u8 ("選音檔"), lastDir(), "*.wav;*.aif;*.aiff;*.flac;*.mp3;*.m4a;*.ogg");
+        chooser = std::make_unique<juce::FileChooser> ("Choose audio file", lastDir(), "*.wav;*.aif;*.aiff;*.flac;*.mp3;*.m4a;*.ogg");
         chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles, [this] (const juce::FileChooser& fc)
         {
             const auto f = fc.getResult();
-            if (f.existsAsFile()) { lastDir() = f.getParentDirectory(); viewA = 0.0; viewB = 1.0; proc.loadFile (track, f); }
+            if (f.existsAsFile()) { lastDir() = f.getParentDirectory(); viewA = 0.0; viewB = 1.0; proc.loadFile (track, f); proc.touched(); }
         });
     }
 
@@ -613,7 +947,7 @@ struct Lane : juce::Component, juce::FileDragAndDropTarget
     void filesDropped (const juce::StringArray& files, int, int) override
     {
         dropping = false;
-        if (files.size() > 0) { viewA = 0.0; viewB = 1.0; proc.loadFile (track, juce::File (files[0])); }
+        if (files.size() > 0) { viewA = 0.0; viewB = 1.0; proc.loadFile (track, juce::File (files[0])); proc.touched(); }
         repaint();
     }
 
@@ -621,10 +955,14 @@ struct Lane : juce::Component, juce::FileDragAndDropTarget
     int track;
     juce::Colour col;
     juce::RangedAudioParameter* pStart = nullptr, *pLen = nullptr;
-    Toggle mute;
+    Toggle mute, liveBtn;
     FilterPad pad;
+    Toggle rec, quant;
+    juce::TextButton linkBtn, snapBtn;
+    juce::ComboBox bars;
+    std::unique_ptr<APVTS::ComboBoxAttachment> barsAtt;
     juce::OwnedArray<Knob> knobs;
-    std::unique_ptr<Choice> lfoRate, lfoWave, filtType;
+    std::unique_ptr<Choice> filtType, fxType;
     juce::Rectangle<int> wave;
     juce::Image waveImg;
     Sample* cachedSample = nullptr;
@@ -644,6 +982,7 @@ struct PhaseRing : juce::Component
     {
         for (int t = 0; t < kTracks; ++t) pPhase[t] = p.apvts.getParameter (ids::tr (t, "phase"));
         pSpread = p.apvts.getParameter ("spread");
+        pOffset = p.apvts.getParameter ("dealOffset");
     }
 
     juce::Point<float> at (double frac, float r) const
@@ -667,7 +1006,7 @@ struct PhaseRing : juce::Component
         const double spread = getParam (pSpread);
         for (int t = 0; t < kTracks; ++t)
         {
-            const bool on = proc.getSample (t) != nullptr;
+            const bool on = proc.getSample (t) != nullptr || proc.isLive (t);
             const double f = dotFrac (getParam (pPhase[t]));
             const auto col = trackColour (t);
             if (on && spread > 0.002)
@@ -707,15 +1046,26 @@ struct PhaseRing : juce::Component
             const float d = at (dotFrac (getParam (pPhase[t])), radius()).getDistanceFrom (e.position);
             if (d < best) { best = d; grabbed = t; }
         }
-        if (grabbed >= 0) pPhase[grabbed]->beginChangeGesture();
+        if (grabbed >= 0) { pPhase[grabbed]->beginChangeGesture(); return; }
+        // 沒抓到圓點 = 抓針：拖到哪，針就在哪（改的是 Offset）
+        needle = true;
+        pOffset->beginChangeGesture();
+        mouseDrag (e);
     }
 
     void mouseDrag (const juce::MouseEvent& e) override
     {
-        if (grabbed < 0) return;
+        if (grabbed < 0 && ! needle) return;
         const auto d = e.position - getLocalBounds().toFloat().getCentre();
         double f = std::atan2 ((double) d.x, (double) -d.y) / juce::MathConstants<double>::twoPi;
         f -= std::floor (f);
+        if (needle)
+        {
+            double o = f - ((double) proc.engine.view.dealPhase.load() - getParam (pOffset));   // 針沒被撥的時候在哪 → 差多少就撥多少
+            o -= std::floor (o);
+            setParam (pOffset, o);
+            return;
+        }
         double ph = 0.5 - f;
         ph -= std::floor (ph);
         setParam (pPhase[grabbed], ph);
@@ -724,13 +1074,17 @@ struct PhaseRing : juce::Component
     void mouseUp (const juce::MouseEvent&) override
     {
         if (grabbed >= 0) pPhase[grabbed]->endChangeGesture();
+        if (needle) pOffset->endChangeGesture();
         grabbed = -1;
+        needle = false;
     }
+    void mouseDoubleClick (const juce::MouseEvent&) override { pOffset->setValueNotifyingHost (0.0f); }   // 針撥回原位
 
     NongProcessor& proc;
     juce::RangedAudioParameter* pPhase[kTracks] = {};
-    juce::RangedAudioParameter* pSpread = nullptr;
+    juce::RangedAudioParameter* pSpread = nullptr, *pOffset = nullptr;
     int grabbed = -1;
+    bool needle = false;
 };
 
 // ---------- 頻段帶：誰拿著哪個頻段 ----------
@@ -761,9 +1115,9 @@ struct BandStrip : juce::Component
         }
         g.setColour (kDim);
         g.setFont (juce::Font (juce::FontOptions (11.0f)));
-        g.drawText (u8 ("低"), foot, juce::Justification::centredLeft);
-        g.drawText (u8 ("誰拿著哪個頻段"), foot, juce::Justification::centred);
-        g.drawText (u8 ("高"), foot, juce::Justification::centredRight);
+        g.drawText ("low", foot, juce::Justification::centredLeft);
+        g.drawText ("which track holds each band", foot, juce::Justification::centred);
+        g.drawText ("high", foot, juce::Justification::centredRight);
     }
 
     NongProcessor& proc;
@@ -777,7 +1131,7 @@ const juce::Colour kSeq { 0xffe6dcc8 };
 
 juce::String msText (float secs)
 {
-    return secs < 0.9995f ? juce::String ((int) std::lround (secs * 1000.0f)) + "ms" : juce::String (secs, 1) + "s";
+    return secs < 0.9995f ? juce::String ((int) std::lround (secs * 1000.0f)) + " ms" : juce::String (secs, 1) + " s";
 }
 
 struct SeqCells : juce::Component
@@ -785,12 +1139,35 @@ struct SeqCells : juce::Component
     SeqCells (NongProcessor& p, int& sel) : proc (p), selected (sel)
     {
         pOn = p.apvts.getParameter ("seqOn"); pRate = p.apvts.getParameter ("seqRate"); pLen = p.apvts.getParameter ("seqLen");
+        int k = 0;
+        for (const char* r : { "RP", "LP", "HP", "BT", "SR" }) pRowLen[k++] = p.apvts.getParameter ("seqLen" + juce::String (r));
+    }
+    int rowLen (int r, int len) const { const int v = (int) std::lround (getParam (pRowLen[r])); return v > 0 ? v : len; }
+
+    // 六排：RP、LP、HP、BT、SR、GATE。左邊是名字，右邊每排一個 R（亂數）。
+    static constexpr int kRows = 6;
+    static constexpr float kLabelW = 36.0f, kRndW = 18.0f;
+    juce::Rectangle<float> rowRect (int r) const
+    {
+        const float H = (float) getHeight(), rpH = 22.0f, fxH = 12.0f;
+        if (r == 0) return { 0.0f, 0.0f, (float) getWidth(), rpH };
+        if (r <= 4) return { 0.0f, rpH + 3.0f + (float) (r - 1) * (fxH + 1.0f), (float) getWidth(), fxH };
+        const float y = rpH + 3.0f + 4.0f * (fxH + 1.0f) + 2.0f;
+        return { 0.0f, y, (float) getWidth(), H - y };
     }
 
-    juce::Rectangle<float> cell (int i) const
+    juce::Rectangle<float> cell (int i, int row = 5) const
     {
-        const float gap = 7.0f, w = ((float) getWidth() - 3.0f * gap) / (float) kSteps;
-        return { (float) i * w + (float) (i / 4) * gap + 1.0f, 0.0f, w - 2.0f, (float) getHeight() };
+        const auto rr = rowRect (row);
+        const float gap = 7.0f, w = ((float) getWidth() - kLabelW - kRndW - 3.0f * gap) / (float) kSteps;
+        return { kLabelW + (float) i * w + (float) (i / 4) * gap + 1.0f, rr.getY(), w - 2.0f, rr.getHeight() };
+    }
+
+    int rowAt (float y) const
+    {
+        for (int r = 0; r < kRows; ++r)
+            if (y >= rowRect (r).getY() - 1.0f && y <= rowRect (r).getBottom() + 1.0f) return r;
+        return -1;
     }
 
     int cellAt (float x) const
@@ -800,12 +1177,57 @@ struct SeqCells : juce::Component
         return -1;
     }
 
+    void paintRows (juce::Graphics& g, bool running, int len, int now)
+    {
+        static const char* names[kRows] = { "RP", "LP", "HP", "BT", "SR", "GATE" };
+        static const juce::Colour cols[5] = { juce::Colour (0xffe8a33d), juce::Colour (0xff5aa0d8), juce::Colour (0xff5aa0d8),
+                                              juce::Colour (0xffd9655b), juce::Colour (0xffd9655b) };
+        g.setFont (juce::Font (juce::FontOptions (10.0f, juce::Font::bold)));
+        for (int r = 0; r < kRows; ++r)
+        {
+            const auto rr = rowRect (r);
+            g.setColour (kDim);
+            // 這一排自己繞幾格：跟 Steps 不一樣時寫在名字後面（在名字上上下拖來改）
+            const bool own = r < 5 && (int) std::lround (getParam (pRowLen[r])) > 0;
+            if (own) g.setColour (cols[r]);
+            g.drawText (own ? juce::String (names[r]) + " " + juce::String (rowLen (r, len)) : juce::String (names[r]), rr.withWidth (kLabelW - 4.0f), juce::Justification::centredRight);
+            g.setColour (kDim.withAlpha (0.7f));
+            g.drawText ("R", rr.withLeft (rr.getRight() - kRndW + 2.0f), juce::Justification::centred);
+            if (r == 5) continue;
+            for (int i = 0; i < kSteps; ++i)
+            {
+                const auto c = cell (i, r);
+                const auto& st = proc.steps[i];
+                const float dim = (i < rowLen (r, len) ? 1.0f : 0.25f) * (running ? 1.0f : 0.55f);
+                const bool playing = running && i == now;
+                g.setColour (playing ? kLine.brighter (0.25f) : kWaveBg);
+                g.fillRoundedRectangle (c, 2.0f);
+                if (r == 0)
+                {
+                    const int v = st.rp.load();
+                    if (v <= 0) continue;
+                    const float h = c.getHeight() * (0.25f + 0.1875f * (float) v);
+                    g.setColour ((playing ? juce::Colours::white : cols[0]).withAlpha (dim));
+                    g.fillRoundedRectangle (c.withTop (c.getBottom() - h), 2.0f);
+                    g.setColour (kBg.withAlpha (dim));
+                    g.drawText ("x" + juce::String (kRpDiv[v]), c.withTop (c.getBottom() - juce::jmax (h, 11.0f)), juce::Justification::centred);
+                }
+                else if (st.fx[r - 1].load())
+                {
+                    g.setColour ((playing ? juce::Colours::white : cols[r]).withAlpha (dim));
+                    g.fillRoundedRectangle (c.reduced (0.0f, 1.0f), 2.0f);
+                }
+            }
+        }
+    }
+
     void paint (juce::Graphics& g) override
     {
         const bool running = getParam (pOn) > 0.5;
         const int len = (int) std::lround (getParam (pLen));
         const int now = proc.engine.view.seqStep.load();
         const double stepSec = (double) ids::seqBeats ((int) std::lround (getParam (pRate))) * 60.0 / juce::jmax (20.0, (double) proc.bpmNow.load());
+        paintRows (g, running, len, now);
 
         for (int i = 0; i < kSteps; ++i)
         {
@@ -841,9 +1263,16 @@ struct SeqCells : juce::Component
                 p.closeSubPath();
                 juce::Graphics::ScopedSaveState save (g);
                 g.reduceClipRegion (c.toNearestInt());
-                g.setColour ((playing ? juce::Colours::white : kSeq).withAlpha (dim));
+                const float prob = s.prob.load();
+                g.setColour ((playing ? juce::Colours::white : kSeq).withAlpha (dim * (0.35f + 0.65f * prob)));
                 g.fillPath (p);
                 g.fillRect (c.getX(), c.getBottom() - 3.0f, c.getWidth(), 3.0f);
+                if (prob < 0.995f)
+                {   // 機率不是 100 % 的格子：上面寫出來
+                    g.setColour (kText.withAlpha (dim));
+                    g.setFont (juce::Font (juce::FontOptions (9.0f)));
+                    g.drawText (juce::String (juce::roundToInt (prob * 100.0f)), c.withHeight (11.0f), juce::Justification::centred);
+                }
             }
             if (! proc.seqAll && i == selected)
             {
@@ -856,26 +1285,61 @@ struct SeqCells : juce::Component
     void mouseDown (const juce::MouseEvent& e) override
     {
         painting = false;
+        lenDrag = probDrag = false;
+        row = rowAt (e.position.y);
+        if (row < 0) return;
+        if (e.position.x < kLabelW && row < 5)   // 在排的名字上拖 = 這一排自己繞幾格（拖到 0 或雙擊 = 跟 Steps 一樣）
+        {
+            lenDrag = true;
+            lenStart = (int) std::lround (getParam (pRowLen[row]));
+            if (lenStart == 0) lenStart = (int) std::lround (getParam (pLen));
+            if (e.getNumberOfClicks() > 1) { setParam (pRowLen[row], 0.0); lenDrag = false; }
+            return;
+        }
+        if (e.position.x > (float) getWidth() - kRndW) { proc.randomizeRow (row); return; }   // 這一排的 R
         const int i = cellAt (e.position.x);
         if (i < 0) return;
-        const bool on = proc.steps[i].on.load();
-        if (! proc.seqAll && selected != i && on) { selected = i; return; }   // 單格模式：先選到它
-        selected = i;
-        paintVal = ! on;
-        proc.steps[i].on = paintVal;
+        auto& st = proc.steps[i];
+        if (row == 0)        // RP：點一下換下一種（關 → x2 → x3 → x4 → x8 → 關），右鍵直接關
+            paintRp = e.mods.isPopupMenu() ? 0 : (st.rp.load() + 1) % 5;
+        else if (row <= 4)
+            paintVal = ! st.fx[row - 1].load();
+        else
+        {
+            const bool on = st.on.load();
+            if (e.mods.isAltDown() && on) { probDrag = true; probCell = i; probStart = st.prob.load(); return; }   // Alt-上下拖 = 這一格的機率
+            if (! proc.seqAll && selected != i && on) { selected = i; return; }   // 單格模式：先選到它
+            selected = i;
+            paintVal = ! on;
+        }
         painting = true;
+        put (i);
+    }
+
+    void put (int i)
+    {
+        auto& st = proc.steps[i];
+        if (row == 0) st.rp = paintRp;
+        else if (row <= 4) st.fx[row - 1] = paintVal;
+        else st.on = paintVal;
+        proc.seqPreset = -1;
     }
 
     void mouseDrag (const juce::MouseEvent& e) override
     {
+        if (lenDrag) { setParam (pRowLen[row], (double) juce::jlimit (0, kSteps, lenStart - e.getDistanceFromDragStartY() / 8)); return; }
+        if (probDrag) { proc.steps[probCell].prob = juce::jlimit (0.0f, 1.0f, probStart - (float) e.getDistanceFromDragStartY() / 80.0f); proc.seqPreset = -1; repaint(); return; }
         const int i = cellAt (e.position.x);
-        if (painting && i >= 0) proc.steps[i].on = paintVal;
+        if (painting && i >= 0) put (i);
     }
 
     NongProcessor& proc;
     int& selected;
     juce::RangedAudioParameter* pOn = nullptr, *pRate = nullptr, *pLen = nullptr;
-    bool painting = false, paintVal = true;
+    juce::RangedAudioParameter* pRowLen[5] = {};
+    bool painting = false, paintVal = true, lenDrag = false, probDrag = false;
+    int row = 5, paintRp = 0, lenStart = 0, probCell = 0;
+    float probStart = 1.0f;
 };
 
 // 包絡面板：四個點，依序是 起音（A）、衰減到持續音量（D、S）、放開的時間點（音長）、釋放（R）。
@@ -932,11 +1396,11 @@ struct EnvPad : juce::Component
         const auto& s = proc.steps[juce::jlimit (0, kSteps - 1, selected)];
         g.setFont (juce::Font (juce::FontOptions (11.0f)));
         g.setColour (kText.withAlpha (0.85f));
-        g.drawText ("A " + msText (s.a.load()) + "   D " + msText (s.d.load()) + "   S " + juce::String ((int) std::lround (s.s.load() * 100.0f)) + "%   "
-                    + u8 ("音長 ") + juce::String ((int) std::lround (s.gate.load() * 100.0f)) + "%   R " + msText (s.r.load()),
+        g.drawText ("A " + msText (s.a.load()) + "   D " + msText (s.d.load()) + "   S " + juce::String ((int) std::lround (s.s.load() * 100.0f)) + " %   Gate "
+                    + juce::String ((int) std::lround (s.gate.load() * 100.0f)) + " %   R " + msText (s.r.load()),
                     a.reduced (6.0f, 2.0f), juce::Justification::topLeft);
         g.setColour (kDim);
-        g.drawText (proc.seqAll ? u8 ("全部的格子") : u8 ("第 ") + juce::String (selected + 1) + u8 (" 格"), a.reduced (6.0f, 2.0f), juce::Justification::topRight);
+        g.drawText (proc.seqAll ? juce::String ("all steps") : "step " + juce::String (selected + 1), a.reduced (6.0f, 2.0f), juce::Justification::topRight);
     }
 
     void set (std::atomic<float> StepData::* m, float v)
@@ -948,6 +1412,7 @@ struct EnvPad : juce::Component
     void apply (const juce::MouseEvent& e)
     {
         const auto G = geo();
+        proc.seqPreset = -1;
         const float x = e.position.x, lvl = juce::jlimit (0.0f, 1.0f, (G.bot - e.position.y) / (G.bot - G.top));
         if (grabbed == 0) set (&StepData::a, juce::jmax (0.0005f, fromT ((x - G.x[0]) / G.seg, kMaxA)));
         else if (grabbed == 1) { set (&StepData::d, juce::jmax (0.001f, fromT ((x - G.x[1]) / G.seg, kMaxD))); set (&StepData::s, lvl); }
@@ -964,6 +1429,13 @@ struct EnvPad : juce::Component
             const float d = point (G, i).getDistanceFrom (e.position);
             if (d < best) { best = d; grabbed = i; }
         }
+        // 有一格 LFO／Macro 在等：點哪個點就推那一段。四個點 = Attack、Decay、Gate（音長）、Release；按著 Shift 點 = Sustain
+        if (proc.mapLfo >= 0)
+        {
+            static const int tg[4] = { MSeqA, MSeqD, MSeqGate, MSeqR };
+            proc.assignMod (e.mods.isShiftDown() ? (int) MSeqS : tg[grabbed], -1);
+            grabbed = -1;
+        }
     }
 
     void mouseDrag (const juce::MouseEvent& e) override { if (grabbed >= 0) apply (e); }
@@ -973,43 +1445,575 @@ struct EnvPad : juce::Component
     int& selected;
     int grabbed = -1;
 };
+
+// 序列的預設：◀ 名字 ▶，點名字開清單
+struct PresetBox : juce::Component
+{
+    explicit PresetBox (NongProcessor& p) : proc (p)
+    {
+        prev.setButtonText ("<"); next.setButtonText (">");
+        for (auto* b : { &prev, &name, &next }) addAndMakeVisible (*b);
+        label.setText ("Pattern", juce::dontSendNotification);
+        label.setJustificationType (juce::Justification::centred);
+        addAndMakeVisible (label);
+        prev.onClick = [this] { step (-1); };
+        next.onClick = [this] { step (1); };
+        name.onClick = [this]
+        {
+            juce::PopupMenu m;
+            for (int i = 0; i < NongProcessor::numSeqPresets(); ++i)
+                m.addItem (i + 1, juce::String (i + 1).paddedLeft ('0', 2) + "  " + NongProcessor::seqPresetName (i), true, i == proc.seqPreset);
+            m.addSeparator();
+            m.addItem (9000, "Custom  (what you drew before picking a preset)", proc.hasCustomSeq() && proc.seqPreset >= 0, proc.seqPreset < 0);
+            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&name), [this] (int r) { if (r == 9000) proc.restoreCustomSeq(); else if (r > 0) { proc.applySeqPreset (r - 1, true); last = r - 1; } });
+        };
+    }
+
+    void step (int d)
+    {
+        const int n = NongProcessor::numSeqPresets();
+        const int from = proc.seqPreset >= 0 ? proc.seqPreset : (d > 0 ? last - 1 : last + 1);
+        last = ((from + d) % n + n) % n;
+        proc.applySeqPreset (last, true);
+    }
+
+    void tick()
+    {
+        const auto t = proc.seqPreset >= 0 ? juce::String (proc.seqPreset + 1).paddedLeft ('0', 2) + "  " + NongProcessor::seqPresetName (proc.seqPreset) : juce::String ("Custom");
+        if (name.getButtonText() != t) name.setButtonText (t);
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds();
+        auto c = r.withSizeKeepingCentre (r.getWidth() - 4, 38);
+        auto row = c.removeFromTop (22);
+        prev.setBounds (row.removeFromLeft (20));
+        next.setBounds (row.removeFromRight (20));
+        name.setBounds (row.reduced (2, 0));
+        label.setBounds (c);
+    }
+
+    NongProcessor& proc;
+    juce::TextButton prev, name, next;
+    juce::Label label;
+    int last = 0;
+};
 } // namespace
+
+// ---------- 總 LFO ----------
+// 可以推旋鈕的八個來源的顏色：四顆 LFO，接著四顆 Macro
+const juce::Colour kSrcCol[kSources] = { juce::Colour (0xffb5d44a), juce::Colour (0xff58b7e8), juce::Colour (0xffe87aa6), juce::Colour (0xffd8c690),
+                                         juce::Colour (0xfff08a4b), juce::Colour (0xff7fd6c2), juce::Colour (0xffb69cf0), juce::Colour (0xfff0d04b),
+                                         juce::Colour (0xffffffff) };
+const juce::Colour kLfoCol[kLfos] = { juce::Colour (0xffb5d44a), juce::Colour (0xff58b7e8), juce::Colour (0xffe87aa6), juce::Colour (0xffd8c690) };
+
+// 一顆 LFO 的一個去處：［推哪裡］［哪條軌道］［推多少］
+struct SlotRow : juce::Component, juce::SettableTooltipClient
+{
+    SlotRow (NongProcessor& p, int l, int k) : proc (p), lfo (l), slot (k), col (kSrcCol[l])
+    {
+        amt.setSliderStyle (juce::Slider::LinearBar);
+        amt.setTextBoxIsEditable (false);
+        amt.setColour (juce::Slider::trackColourId, col.withAlpha (0.4f));
+        amt.setColour (juce::Slider::backgroundColourId, kWaveBg);
+        amt.setColour (juce::Slider::textBoxTextColourId, kText);
+        amt.setColour (juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
+        addAndMakeVisible (amt);
+        att = std::make_unique<APVTS::SliderAttachment> (p.apvts, ids::amt (l, k), amt);
+        setTooltip ("Click, then click any knob (or a waveform / filter panel) to send this LFO / Macro there. It pushes all four tracks; click the small box (All / 1-4) to pick one track, or Alt-click the knob. The x on the left removes the mapping. Right-click = list");
+    }
+
+    bool armed() const { return proc.mapLfo == lfo && proc.mapSlot == slot; }
+    int target() const { return proc.mods[lfo][slot].target.load(); }
+    juce::Rectangle<int> amtArea() const { return getLocalBounds().removeFromRight (54); }
+    juce::Rectangle<int> scopeArea() const { return getLocalBounds().withTrimmedRight (56).removeFromRight (28); }
+    juce::Rectangle<int> tgtArea() const { return getLocalBounds().withTrimmedRight (86); }
+    juce::Rectangle<int> clearArea() const { return tgtArea().removeFromLeft (18); }   // 有指派時左邊的 ×：取消這一格
+
+    void resized() override { amt.setBounds (amtArea()); }
+
+    void tick()
+    {
+        const int now = target() * 16 + proc.mods[lfo][slot].track.load() + 1 + (armed() ? 1000 : 0);
+        if (now == shown) return;
+        shown = now;
+        amt.setAlpha (target() != MNone ? 1.0f : 0.3f);
+        repaint();
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        const int t = target(), trk = proc.mods[lfo][slot].track.load();
+        const bool on = t != MNone, arm = armed();
+        const auto a = tgtArea().toFloat();
+        g.setColour (arm ? col : kWaveBg);
+        g.fillRoundedRectangle (a, 3.0f);
+        g.setColour (arm ? kBg : on ? kText : kDim);
+        g.setFont (juce::Font (juce::FontOptions (11.0f)));
+        g.drawFittedText (arm ? "click a knob" : on ? modSpec (t).name : "Map", (on && ! arm ? a.withTrimmedLeft (14.0f) : a).toNearestInt().reduced (4, 0), juce::Justification::centred, 1, 0.7f);
+        if (on && perTrackTarget (t))
+        {
+            const auto sc = scopeArea().toFloat().reduced (1.0f, 0.0f);
+            g.setColour (kWaveBg);
+            g.fillRoundedRectangle (sc, 3.0f);
+            g.setColour (trk < 0 ? kDim : trackColour (trk));
+            g.drawText (trk < 0 ? juce::String ("All") : juce::String (trk + 1), sc, juce::Justification::centred);
+        }
+        if (on && ! arm)
+        {
+            g.setColour (kDim);
+            g.setFont (juce::Font (juce::FontOptions (13.0f, juce::Font::bold)));
+            g.drawText (juce::String::fromUTF8 ("\xc3\x97"), clearArea(), juce::Justification::centred);
+        }
+    }
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        const int t = target();
+        if (scopeArea().contains (e.getPosition()))
+        {
+            // 這一格推哪條軌道：All → 1 → 2 → 3 → 4 → All
+            if (perTrackTarget (t))
+            {
+                const int trk = proc.mods[lfo][slot].track.load();
+                proc.setMod (lfo, slot, t, trk + 1 >= kTracks ? -1 : trk + 1);
+            }
+            return;
+        }
+        if (! tgtArea().contains (e.getPosition())) return;
+        if (e.mods.isPopupMenu()) { menu(); return; }
+        if (t != MNone && ! armed() && clearArea().contains (e.getPosition())) { proc.setMod (lfo, slot, MNone, -1); proc.touched(); return; }   // × = 取消
+        if (armed()) proc.mapLfo = proc.mapSlot = -1;
+        else { proc.mapLfo = lfo; proc.mapSlot = slot; }
+    }
+
+    void menu()
+    {
+        const int cur = target();
+        juce::PopupMenu m;
+        // 軌道的參數：一定要選是哪一條（或四條），不會默默變成四條都推
+        const int curTrk = proc.mods[lfo][slot].track.load();
+        m.addSectionHeader ("Per track");
+        for (int t = MNone + 1; t < kNumTargets; ++t)
+        {
+            if (! perTrackTarget (t)) continue;
+            juce::PopupMenu sub;
+            for (int k = 0; k < kTracks; ++k) sub.addItem (100 + t * 8 + k, "Track " + juce::String (k + 1), true, t == cur && curTrk == k);
+            sub.addSeparator();
+            sub.addItem (100 + t * 8 + 7, "All four tracks", true, t == cur && curTrk < 0);
+            m.addSubMenu (modSpec (t).name, sub, true, nullptr, t == cur);
+        }
+        m.addSectionHeader ("Global");
+        for (int t = MNone + 1; t < kNumTargets; ++t)
+            if (! perTrackTarget (t)) m.addItem (t, modSpec (t).name, true, t == cur);
+        m.addSeparator();
+        m.addItem (1000, "Clear", cur != MNone);
+        juce::Component::SafePointer<SlotRow> safe (this);
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this), [safe] (int r)
+        {
+            if (safe == nullptr || r <= 0) return;
+            auto& p = safe->proc;
+            if (r == 1000) { p.setMod (safe->lfo, safe->slot, MNone, -1); return; }
+            p.mapLfo = safe->lfo; p.mapSlot = safe->slot;
+            if (r >= 100) { const int k = (r - 100) % 8; p.assignMod ((r - 100) / 8, k == 7 ? -1 : k); }
+            else p.assignMod (r, -1);
+        });
+    }
+
+    NongProcessor& proc;
+    int lfo, slot, shown = -1;
+    juce::Colour col;
+    juce::Slider amt;
+    std::unique_ptr<APVTS::SliderAttachment> att;
+};
+
+struct LfoPanel : juce::Component
+{
+    LfoPanel (NongProcessor& p, int n) : proc (p), index (n), col (kLfoCol[n]),
+        mode (p.apvts, ids::lfo (n, "sync")), rate (p.apvts, ids::lfo (n, "rate"), "Bars"), wave (p.apvts, ids::lfo (n, "wave"), "Wave"),
+        phase (p.apvts, ids::lfo (n, "phase"), "Phase", kLfoCol[n]), depth (p.apvts, ids::lfo (n, "depth"), "Depth", kLfoCol[n]),
+        spread (p.apvts, ids::lfo (n, "spread"), "Spread", kLfoCol[n]), smooth (p.apvts, ids::lfo (n, "smooth"), "Smooth", kLfoCol[n]),
+        jitter (p.apvts, ids::lfo (n, "jitter"), "Jitter", kLfoCol[n]), steps (p.apvts, ids::lfo (n, "steps"), "Steps", kLfoCol[n]),
+        hold (p.apvts, ids::lfo (n, "hold"), "HOLD", kLfoCol[n])
+    {
+        hz.setSliderStyle (juce::Slider::LinearBar);
+        hz.setTextBoxIsEditable (false);
+        hz.setColour (juce::Slider::trackColourId, col.withAlpha (0.4f));
+        hz.setColour (juce::Slider::backgroundColourId, kWaveBg);
+        hz.setColour (juce::Slider::textBoxTextColourId, kText);
+        hz.setColour (juce::Slider::textBoxOutlineColourId, kLine);
+        hzAtt = std::make_unique<APVTS::SliderAttachment> (p.apvts, ids::lfo (n, "hz"), hz);
+        for (juce::Component* c : std::initializer_list<juce::Component*> { &mode, &rate, &hz, &wave, &phase, &depth, &spread, &smooth, &jitter, &steps, &hold }) addAndMakeVisible (c);
+        pSteps = p.apvts.getRawParameterValue (ids::lfo (n, "steps"));
+        jitter.slider.setTooltip ("Adds an irregular wobble on top of the wave. Each track wobbles on its own. Tied to Seed, so it repeats the same way");
+        steps.slider.setTooltip ("Chops the wave into this many levels (Off = smooth)");
+        hold.setTooltip ("Freezes this LFO at its current value. Release and it rejoins where the wave has got to");
+        for (int k = 0; k < kSlots; ++k) { rows.add (new SlotRow (p, n, k)); addAndMakeVisible (rows.getLast()); }
+        pWave = p.apvts.getRawParameterValue (ids::lfo (n, "wave"));
+        pDepth = p.apvts.getRawParameterValue (ids::lfo (n, "depth"));
+        pSeed = p.apvts.getRawParameterValue ("seed");
+        spread.slider.setTooltip ("0 % = the four tracks move together. 100 % = each track is offset by its own Phase (the ring), so they take turns");
+        smooth.slider.setTooltip ("Rounds off the edges of Square / Step Rnd");
+        depth.slider.setTooltip ("Scales everything this LFO does");
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds();
+        auto left = r.removeFromLeft (150);
+        r.removeFromLeft (8);
+        const int rh = r.getHeight() / kSlots;
+        for (auto* row : rows) row->setBounds (r.removeFromTop (rh).reduced (0, 3));
+
+        auto top = left.removeFromTop (24);
+        titleArea = top.removeFromLeft (42);
+        mode.setBounds (top.removeFromLeft (66).reduced (0, 2));
+        scopeArea = top.reduced (4, 2);
+        auto mid = left.removeFromTop (42);
+        auto ra = mid.removeFromLeft (75);
+        rate.setBounds (ra);
+        hz.setBounds (ra.withSizeKeepingCentre (ra.getWidth() - 4, 38).removeFromTop (22));
+        hzLabel = ra.withSizeKeepingCentre (ra.getWidth() - 4, 38).removeFromBottom (16);
+        wave.setBounds (mid);
+        const int w = left.getWidth() / 4;
+        auto row1 = left.removeFromTop (left.getHeight() / 2), row2 = left;
+        for (auto* k : { &phase, &depth, &spread, &smooth }) k->setBounds (row1.removeFromLeft (w));
+        for (auto* k : { &jitter, &steps }) k->setBounds (row2.removeFromLeft (w));
+        hold.setBounds (row2.withSizeKeepingCentre (58, 22));
+    }
+
+    void tick()
+    {
+        rate.setVisible (mode.isSync);
+        hz.setVisible (! mode.isSync);
+        for (auto* row : rows) row->tick();
+        repaint (0, 0, 150, 66);
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        g.setColour (col);
+        g.setFont (juce::Font (juce::FontOptions (12.0f, juce::Font::bold)));
+        g.drawText ("LFO " + juce::String (index + 1), titleArea, juce::Justification::centredLeft);
+        if (! mode.isSync)
+        {
+            g.setColour (kDim);
+            g.setFont (juce::Font (juce::FontOptions (11.0f)));
+            g.drawText ("Rate", hzLabel, juce::Justification::centred);
+        }
+
+        // 小示波器：一圈的形狀，點 = 現在走到哪（高度是真的送出去的值）
+        const auto a = scopeArea.toFloat();
+        const int wv = (int) std::lround (pWave->load());
+        const float dp = pDepth->load();
+        const int ns = (int) std::lround (pSteps->load());
+        const uint32_t seed = (uint32_t) std::lround (pSeed->load()) + 100 + (uint32_t) index;
+        juce::Path path;
+        for (int x = 0; x <= (int) a.getWidth(); ++x)
+        {
+            float raw = 2.0f * waveShape (wv, (double) x / a.getWidth() * 0.999, seed) - 1.0f;
+            if (ns >= 2) raw = std::round ((raw + 1.0f) * 0.5f * (float) (ns - 1)) / (float) (ns - 1) * 2.0f - 1.0f;
+            const float v = raw * dp;
+            const float y = a.getCentreY() - v * a.getHeight() * 0.45f;
+            if (x == 0) path.startNewSubPath (a.getX(), y); else path.lineTo (a.getX() + (float) x, y);
+        }
+        g.setColour (col.withAlpha (0.6f));
+        g.strokePath (path, juce::PathStrokeType (1.2f));
+        const float ph = proc.engine.view.lfoPhase[index].load(), now = proc.engine.view.lfo[index][kTracks].load();
+        g.setColour (juce::Colours::white);
+        g.fillEllipse (a.getX() + ph * a.getWidth() - 2.5f, a.getCentreY() - now * a.getHeight() * 0.45f - 2.5f, 5.0f, 5.0f);
+    }
+
+    NongProcessor& proc;
+    int index;
+    juce::Colour col;
+    ModeSwitch mode;
+    Choice rate, wave;
+    juce::Slider hz;
+    std::unique_ptr<APVTS::SliderAttachment> hzAtt;
+    Knob phase, depth, spread, smooth, jitter, steps;
+    Toggle hold;
+    juce::OwnedArray<SlotRow> rows;
+    juce::Rectangle<int> titleArea, scopeArea, hzLabel;
+    std::atomic<float>* pWave = nullptr, *pDepth = nullptr, *pSeed = nullptr, *pSteps = nullptr;
+};
+
+// 左鍵做事、右鍵開選單的按鈕
+struct RightButton : juce::TextButton
+{
+    std::function<void()> onRight;
+    void mouseDown (const juce::MouseEvent& e) override { if (e.mods.isPopupMenu()) { if (onRight) onRight(); return; } juce::TextButton::mouseDown (e); }
+    void mouseUp (const juce::MouseEvent& e) override { if (! e.mods.isPopupMenu()) juce::TextButton::mouseUp (e); }
+};
+
+// ---------- Macro ----------
+// 一顆大旋鈕同時推四個地方。指派方式跟 LFO 一樣：按 Map，再點旋鈕。
+struct MacroPanel : juce::Component
+{
+    MacroPanel (NongProcessor& p, int n) : index (n), knob (p.apvts, ids::mac (n), "Macro " + juce::String (n + 1), kSrcCol[kLfos + n])
+    {
+        addAndMakeVisible (knob);
+        knob.slider.setTooltip ("One knob that pushes up to four things at once. At 0 % nothing is pushed; the bars on the right set how far each one goes at 100 %");
+        for (int k = 0; k < kSlots; ++k) { rows.add (new SlotRow (p, kLfos + n, k)); addAndMakeVisible (rows.getLast()); }
+    }
+    void resized() override
+    {
+        auto r = getLocalBounds();
+        knob.setBounds (r.removeFromLeft (150).reduced (18, 22));
+        r.removeFromLeft (8);
+        const int rh = r.getHeight() / kSlots;
+        for (auto* row : rows) row->setBounds (r.removeFromTop (rh).reduced (0, 3));
+    }
+    void tick() { for (auto* row : rows) row->tick(); }
+    int index;
+    Knob knob;
+    juce::OwnedArray<SlotRow> rows;
+};
+
+// ---------- 音量跟隨 ----------
+// Audio In 越大聲，推得越多。三顆旋鈕、一條現在的值、四個去處。
+struct EnvPanel : juce::Component
+{
+    explicit EnvPanel (NongProcessor& p) : proc (p), gain (p.apvts, "envGain", "Sens", kText), atk (p.apvts, "envAtk", "Attack", kText), rel (p.apvts, "envRel", "Release", kText)
+    {
+        for (auto* k : { &gain, &atk, &rel }) addAndMakeVisible (k);
+        for (int k = 0; k < kSlots; ++k) { rows.add (new SlotRow (p, kEnvSrc, k)); addAndMakeVisible (rows.getLast()); }
+    }
+    void resized() override
+    {
+        auto r = getLocalBounds();
+        auto right = r.removeFromRight (r.getWidth() / 2).reduced (6, 0);
+        const int rh = right.getHeight() / kSlots;
+        for (auto* row : rows) row->setBounds (right.removeFromTop (rh).reduced (0, 3));
+        r.removeFromTop (22);
+        meter = r.removeFromBottom (26).reduced (10, 6);
+        const int w = r.getWidth() / 3;
+        for (auto* k : { &gain, &atk, &rel }) k->setBounds (r.removeFromLeft (w).reduced (8, 2));
+    }
+    void paint (juce::Graphics& g) override
+    {
+        g.setColour (kText); g.setFont (juce::Font (juce::FontOptions (12.0f, juce::Font::bold)));
+        g.drawText ("FOLLOWER   (Audio In level pushes knobs)", getLocalBounds().removeFromTop (18).withTrimmedLeft (8), juce::Justification::centredLeft);
+        g.setColour (kWaveBg); g.fillRoundedRectangle (meter.toFloat(), 3.0f);
+        g.setColour (kText.withAlpha (0.8f)); g.fillRoundedRectangle (meter.toFloat().withWidth ((float) meter.getWidth() * shownVal), 3.0f);
+    }
+    void tick()
+    {
+        for (auto* row : rows) row->tick();
+        const float v = proc.envValue.load();
+        if (std::abs (v - shownVal) > 0.004f) { shownVal = v; repaint (meter); }
+    }
+    NongProcessor& proc;
+    Knob gain, atk, rel;
+    juce::OwnedArray<SlotRow> rows;
+    juce::Rectangle<int> meter;
+    float shownVal = 0.0f;
+};
+
+// 一條橫的滑桿綁一個參數，字自己寫（放在最上面那一排用）
+struct BarParam : juce::Component
+{
+    BarParam (APVTS& s, const juce::String& id, juce::Colour col, std::function<juce::String (double)> text)
+    {
+        bar.setSliderStyle (juce::Slider::LinearBar);
+        bar.setTextBoxIsEditable (false);
+        bar.setColour (juce::Slider::trackColourId, col.withAlpha (0.55f));
+        bar.setColour (juce::Slider::backgroundColourId, kWaveBg);
+        bar.setColour (juce::Slider::textBoxTextColourId, kText);
+        bar.setColour (juce::Slider::textBoxOutlineColourId, kLine);
+        addAndMakeVisible (bar);
+        att = std::make_unique<APVTS::SliderAttachment> (s, id, bar);
+        bar.textFromValueFunction = std::move (text);
+        bar.updateText();
+    }
+    void resized() override { bar.setBounds (getLocalBounds()); }
+    juce::Slider bar;
+    std::unique_ptr<APVTS::SliderAttachment> att;
+};
+
+// ---------- 場景 ----------
+// 八格。點有東西的格子 = 旋鈕全部回到那一格。點空的格子 = 把現在存進去。
+// SAVE 亮著時點任何一格 = 存（蓋掉）。TO 亮著時點一格 = 它變成 Morph 要滑過去的目標。
+struct SceneBar : juce::Component, juce::SettableTooltipClient
+{
+    explicit SceneBar (NongProcessor& p) : proc (p)
+    {
+        setTooltip ("Scenes: click a filled slot to jump there, an empty slot to store. SAVE then a slot = overwrite. TO then a slot = Morph slides towards it. Alt-click = clear");
+    }
+    static constexpr int kCell = 30;
+    juce::Rectangle<int> cell (int n) const { return juce::Rectangle<int> (n * kCell, 0, kCell - 3, getHeight()); }
+    juce::Rectangle<int> saveArea() const { return juce::Rectangle<int> (kScenes * kCell + 4, 0, 46, getHeight()); }
+    juce::Rectangle<int> toArea() const { return juce::Rectangle<int> (kScenes * kCell + 54, 0, 34, getHeight()); }
+    void tick()
+    {
+        int now = (armSave ? 1 : 0) + (armTo ? 2 : 0) + proc.currentScene() * 4 + proc.morphTarget() * 64;
+        for (int n = 0; n < kScenes; ++n) now = now * 2 + (proc.sceneUsed (n) ? 1 : 0);
+        if (now != shown) { shown = now; repaint(); }
+    }
+    void paint (juce::Graphics& g) override
+    {
+        g.setFont (juce::Font (juce::FontOptions (12.0f, juce::Font::bold)));
+        const int cur = proc.currentScene(), to = proc.morphTarget();
+        for (int n = 0; n < kScenes; ++n)
+        {
+            const auto a = cell (n).toFloat();
+            const bool used = proc.sceneUsed (n);
+            g.setColour (n == cur && used ? kText : used ? kLine : kWaveBg);
+            g.fillRoundedRectangle (a, 3.0f);
+            if (n == to && used) { g.setColour (juce::Colour (0xfff08a4b)); g.drawRoundedRectangle (a.reduced (1.0f), 3.0f, 2.0f); }
+            g.setColour (n == cur && used ? kBg : used ? kText : kDim.withAlpha (0.5f));
+            g.drawText (juce::String (n + 1), a, juce::Justification::centred);
+        }
+        auto button = [&] (juce::Rectangle<int> r, const char* text, bool on, juce::Colour c)
+        {
+            g.setColour (on ? c : kWaveBg); g.fillRoundedRectangle (r.toFloat(), 3.0f);
+            g.setColour (on ? kBg : kDim); g.setFont (juce::Font (juce::FontOptions (10.5f, juce::Font::bold)));
+            g.drawText (text, r, juce::Justification::centred);
+        };
+        button (saveArea(), "SAVE", armSave, juce::Colour (0xffe0483e));
+        button (toArea(), "TO", armTo, juce::Colour (0xfff08a4b));
+    }
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (saveArea().contains (e.getPosition())) { armSave = ! armSave; armTo = false; return; }
+        if (toArea().contains (e.getPosition())) { armTo = ! armTo; armSave = false; return; }
+        const int n = e.x / kCell;
+        if (n < 0 || n >= kScenes) return;
+        if (e.mods.isAltDown()) proc.clearScene (n);
+        else if (armSave || ! proc.sceneUsed (n)) { proc.storeScene (n); if (! armTo) proc.selectScene (n); }
+        else if (armTo) proc.setMorphTarget (n);
+        else proc.selectScene (n);
+        armSave = armTo = false;
+    }
+    NongProcessor& proc;
+    bool armSave = false, armTo = false;
+    int shown = -1;
+};
+
+// ---------- 總輸出表 ----------
+// 量的是軟限幅之前的大小。−3 dB 那條線以上限幅開始壓（聲音會開始變髒），超過 0 dB 亮紅燈。
+struct Meter : juce::Component, juce::SettableTooltipClient
+{
+    explicit Meter (NongProcessor& p) : proc (p) { setTooltip ("Output level before the limiter. Above the line (-3 dB) the limiter starts squashing; red = over 0 dB"); }
+    void tick()
+    {
+        const float pk = proc.engine.view.outPeak.exchange (0.0f);
+        shown = juce::jmax (pk, shown * 0.82f);
+        if (pk > 1.0f) clipHold = 45;
+        else if (clipHold > 0) --clipHold;
+        repaint();
+    }
+    static float xOfDb (float db) { return juce::jlimit (0.0f, 1.0f, (db + 48.0f) / 54.0f); }
+    void paint (juce::Graphics& g) override
+    {
+        auto r = getLocalBounds().toFloat().reduced (1.0f, 7.0f);
+        auto lamp = r.removeFromRight (30.0f); r.removeFromRight (4.0f);
+        g.setColour (kWaveBg); g.fillRoundedRectangle (r, 2.0f);
+        const float db = juce::Decibels::gainToDecibels (shown, -100.0f), w = xOfDb (db) * r.getWidth();
+        const float limit = xOfDb (-3.1f) * r.getWidth(), zero = xOfDb (0.0f) * r.getWidth();
+        g.setColour (juce::Colour (0xff6fc48a)); g.fillRect (r.withWidth (juce::jmin (w, limit)));
+        if (w > limit) { g.setColour (juce::Colour (0xffe8a33d)); g.fillRect (r.withLeft (r.getX() + limit).withRight (r.getX() + juce::jmin (w, zero))); }
+        if (w > zero) { g.setColour (juce::Colour (0xffe0483e)); g.fillRect (r.withLeft (r.getX() + zero).withRight (r.getX() + w)); }
+        g.setColour (kText.withAlpha (0.6f)); g.fillRect (r.getX() + limit, r.getY() - 2.0f, 1.0f, r.getHeight() + 4.0f);
+        g.setColour (clipHold > 0 ? juce::Colour (0xffe0483e) : kLine); g.fillRoundedRectangle (lamp, 2.0f);
+        g.setColour (clipHold > 0 ? juce::Colours::white : kDim); g.setFont (juce::Font (juce::FontOptions (9.5f, juce::Font::bold)));
+        g.drawText ("OVER", lamp, juce::Justification::centred);
+    }
+    NongProcessor& proc;
+    float shown = 0.0f;
+    int clipHold = 0;
+};
+
+template <typename F> void eachKnob (juce::Component& c, F&& f)
+{
+    for (auto* ch : c.getChildren())
+    {
+        if (auto* k = dynamic_cast<Knob*> (ch)) f (*k);
+        else eachKnob (*ch, f);
+    }
+}
 
 // ---------- 整個視窗 ----------
 
 struct NongEditor::Impl
 {
     explicit Impl (NongProcessor& p)
-        : ring (p), strip (p), play (p.apvts),
-          dealSync (p.apvts, "dealSync", "Sync"), dealRate (p.apvts, "dealRate", u8 ("小節/圈")), dealHz (p.apvts, "dealHz", u8 ("速度"), kText),
-          dealWave (p.apvts, "dealWave", u8 ("波形")), hardness (p.apvts, "hardness", u8 ("硬度"), kText), spread (p.apvts, "spread", u8 ("頻段展開"), kText),
-          spreadMode (p.apvts, "spreadMode", u8 ("展開方式")), depth (p.apvts, "dealDepth", u8 ("深度"), kText),
-          grainOn (p.apvts, "grainOn", u8 ("粒子"), juce::Colour (0xffe8a33d)), grainSync (p.apvts, "grainSync", "Sync"),
-          grainRate (p.apvts, "grainRate", u8 ("幾分音符")), grainHz (p.apvts, "grainHz", u8 ("速度"), kText), grainSize (p.apvts, "grainSize", u8 ("大小"), kText),
-          chaos (p.apvts, "chaos", u8 ("亂度"), kText), spray (p.apvts, "spray", u8 ("位置抖動"), kText), scatter (p.apvts, "scatter", u8 ("左右散開"), kText),
-          seed (p.apvts, "seed", u8 ("編號"), kText), master (p.apvts, "master", u8 ("總音量"), kText),
-          seqOn (p.apvts, "seqOn", u8 ("序列"), kSeq), seqRate (p.apvts, "seqRate", u8 ("一格")),
-          seqLen (p.apvts, "seqLen", u8 ("步數"), kSeq), seqDepth (p.apvts, "seqDepth", u8 ("深度"), kSeq),
-          cells (p, selStep), pad (p, selStep)
+        : proc (p), ring (p), strip (p), play (p.apvts), meter (p), env (p), scenes (p),
+          morph (p.apvts, "morph", juce::Colour (0xfff08a4b), [&p] (double v)
+                 { const int a = p.currentScene(), b = p.morphTarget(); return "Morph  " + (a >= 0 && b >= 0 ? juce::String (a + 1) + " > " + juce::String (b + 1) + "  " : juce::String()) + juce::String (juce::roundToInt (v * 100.0)) + " %"; }),
+          dealSync (p.apvts, "dealSync"), dealRate (p.apvts, "dealRate", "Bars / Cycle"), dealHz (p.apvts, "dealHz", "Rate", kText),
+          dealWave (p.apvts, "dealWave", "Wave"), hardness (p.apvts, "hardness", "Hardness", kText),
+          dealListen (p.apvts, "dealListen", "Listen", kText), dealCross (p.apvts, "dealCross", "Cross", kText), dealDrift (p.apvts, "dealDrift", "Drift", kText), dealSmear (p.apvts, "dealSmear", "Smear", kText), dealSpace (p.apvts, "dealSpace", "Space", kText),
+          dealOffset (p.apvts, "dealOffset", "Offset", kText), dealHold (p.apvts, "dealHold", "HOLD", kText), freeze (p.apvts, "freeze", "FREEZE", juce::Colour (0xff58b7e8)), spread (p.apvts, "spread", "Band Spread", kText),
+          spreadMode (p.apvts, "spreadMode", "Spread Mode"), depth (p.apvts, "dealDepth", "Depth", kText),
+          grainOn (p.apvts, "grainOn", "Grain", juce::Colour (0xffe8a33d)), grainSync (p.apvts, "grainSync"),
+          grainRate (p.apvts, "grainRate", "Note"), grainHz (p.apvts, "grainHz", "Rate", kText), grainSize (p.apvts, "grainSize", "Size", kText),
+          chaos (p.apvts, "chaos", "Chaos", kText), spray (p.apvts, "spray", "Spray", kText), scatter (p.apvts, "scatter", "Scatter", kText), grainRev (p.apvts, "grainRev", "Reverse", kText), grainShape (p.apvts, "grainShape", "Shape", kText), grainPitchRnd (p.apvts, "grainPitchRnd", "Pitch Rnd", kText), grainScale (p.apvts, "grainScale", "Scale"),
+          grainAtk (p.apvts, "grainAtk", "Attack", kText), grainRel (p.apvts, "grainRel", "Release", kText), grainJitter (p.apvts, "grainJitter", "Jitter", kText), grainDens (p.apvts, "grainDens", "Density", kText),
+          grainSizeRnd (p.apvts, "grainSizeRnd", "Size Rnd", kText), grainLevelRnd (p.apvts, "grainLevelRnd", "Level Rnd", kText), grainFiltType (p.apvts, "grainFiltType", "Grain Filter"),
+          grainFiltHz (p.apvts, "grainFiltHz", "Freq", kText), grainFiltQ (p.apvts, "grainFiltQ", "Q", kText), grainFiltRnd (p.apvts, "grainFiltRnd", "Filt Rnd", kText), grainFiltEnv (p.apvts, "grainFiltEnv", "Filt Env", kText),
+          seed (p.apvts, "seed", "Seed", kText), master (p.apvts, "master", "Master", kText),
+          seqOn (p.apvts, "seqOn", "Seq", kSeq), seqRate (p.apvts, "seqRate", "Step"),
+          seqLen (p.apvts, "seqLen", "Steps", kSeq), seqSwing (p.apvts, "seqSwing", "Swing", kSeq), seqDepth (p.apvts, "seqDepth", "Depth", kSeq),
+          seqLP (p.apvts, "seqLP", "LP", juce::Colour (0xff5aa0d8)), seqHP (p.apvts, "seqHP", "HP", juce::Colour (0xff5aa0d8)),
+          seqBits (p.apvts, "seqBits", "Bits", juce::Colour (0xffd9655b)), seqSR (p.apvts, "seqSR", "SR", juce::Colour (0xffd9655b)),
+          cells (p, selStep), pad (p, selStep), presets (p)
     {
         for (int t = 0; t < kTracks; ++t) lanes.add (new Lane (p, t));
+        for (int n = 0; n < kLfos; ++n)
+        {
+            lfos.add (new LfoPanel (p, n));
+            pDepth[n] = p.apvts.getRawParameterValue (ids::lfo (n, "depth"));
+        }
+        for (int n = 0; n < kSources; ++n)
+            for (int k = 0; k < kSlots; ++k) pAmt[n][k] = p.apvts.getRawParameterValue (ids::amt (n, k));
+        for (int n = 0; n < kMacros; ++n)
+        {
+            macs.add (new MacroPanel (p, n));
+            pMac[n] = p.apvts.getRawParameterValue (ids::mac (n));
+            macBars.add (new BarParam (p.apvts, ids::mac (n), kSrcCol[kLfos + n], [n] (double v) { return "M" + juce::String (n + 1) + "  " + juce::String (juce::roundToInt (v * 100.0)) + " %"; }));
+        }
     }
 
+    NongProcessor& proc;
     Look look;
     juce::OwnedArray<Lane> lanes;
+    Meter meter;
     PhaseRing ring;
     BandStrip strip;
     PlayButton play;
     SpaceKey space;
     juce::Component::SafePointer<juce::Component> keyTarget;
-    Toggle dealSync; Choice dealRate; Knob dealHz; Choice dealWave; Knob hardness, spread; Choice spreadMode; Knob depth;
-    Toggle grainOn, grainSync; Choice grainRate; Knob grainHz, grainSize, chaos, spray, scatter, seed, master;
+    juce::OwnedArray<LfoPanel> lfos;
+    std::vector<Knob*> knobs;                 // 視窗裡所有的旋鈕
+    std::atomic<float>* pDepth[kLfos] = {}, *pAmt[kSources][kSlots] = {}, *pMac[kMacros] = {};
+    EnvPanel env;
+    SceneBar scenes;
+    BarParam morph;
+    juce::OwnedArray<BarParam> macBars;
+    juce::OwnedArray<MacroPanel> macs;
+    juce::TextButton tabLfo, tabMac, tabEnv;
+    int page = 0;   // LFO 那一區現在看哪一頁：0 LFO、1 Macro、2 音量跟隨
+    ModeSwitch dealSync; Choice dealRate; Knob dealHz; Choice dealWave; Knob hardness, dealListen, dealCross, dealDrift, dealSmear, dealSpace, dealOffset;
+    juce::TextButton hTabWheel, hTabBlend; int dealPage = 0;   // HANDOFF 區兩頁：0 = 輪子；1 = 其他的融合方式
+    Toggle dealHold, freeze; Knob spread; Choice spreadMode; Knob depth;
+    Toggle grainOn; ModeSwitch grainSync; Choice grainRate; Knob grainHz, grainSize, chaos, spray, scatter, seed, master;
+    Knob grainRev, grainShape, grainPitchRnd; Choice grainScale;
+    Knob grainAtk, grainRel, grainJitter, grainDens, grainSizeRnd, grainLevelRnd; Choice grainFiltType; Knob grainFiltHz, grainFiltQ, grainFiltRnd, grainFiltEnv;
+    juce::TextButton gTabTime, gTabTone; int grainPage = 0;   // GRAIN 區兩頁：0 = 什麼時候出、出多少；1 = 每一顆長什麼樣
     int selStep = 0;
-    Toggle seqOn; Choice seqRate; Knob seqLen, seqDepth;
+    Toggle seqOn; Choice seqRate; Knob seqLen, seqSwing, seqDepth, seqLP, seqHP, seqBits, seqSR;
     SeqCells cells;
-    juce::TextButton allBtn;
+    juce::TextButton allBtn, rndBtn;
+    RightButton rndAll;
+    juce::TextButton presetBtn;   // 現在的 preset；點開是清單、存檔
     EnvPad pad;
-    juce::Rectangle<int> dealBox, grainBox, ringBox, seqBox;
+    PresetBox presets;
+    juce::TooltipWindow tips;
+    juce::Rectangle<int> dealBox, grainBox, ringBox, seqBox, lfoBox;
+    juce::StringArray testClicks;             // 獨立版測試用：--click=x,y;x,y,alt（視窗座標，每半秒點一個）
+    int testTick = 0;
 };
 
 NongEditor::NongEditor (NongProcessor& p) : AudioProcessorEditor (p), proc (p), impl (std::make_unique<Impl> (p))
@@ -1018,16 +2022,174 @@ NongEditor::NongEditor (NongProcessor& p) : AudioProcessorEditor (p), proc (p), 
     juce::LookAndFeel::setDefaultLookAndFeel (&impl->look);
     auto& i = *impl;
     for (auto* l : i.lanes) addAndMakeVisible (l);
+    for (auto* l : i.lfos) addAndMakeVisible (l);
+    for (auto* m : i.macs) addChildComponent (m);
+    for (auto* m : i.macBars) addAndMakeVisible (m);
+    addAndMakeVisible (i.scenes);
+    addAndMakeVisible (i.dealOffset);
+    addAndMakeVisible (i.dealHold);
+    addAndMakeVisible (i.freeze);
+    i.dealHold.setTooltip ("Stops the handoff needle where it is. Drag the needle in the PHASE ring (or turn Offset) to choose by hand whose turn it is");
+    i.freeze.setTooltip ("Everything stands still: the Audio In tape locks, all four LFOs hold, the handoff needle stops. Click again to let go. MIDI note D4 does the same while held");
+    addAndMakeVisible (i.morph);
+    i.morph.bar.setTooltip ("Slides the knobs from the current scene towards the TO scene. Menus and switches do not slide: click the scene to land on it");
+    // LFO 那一條的兩頁：四顆 LFO，或四顆 Macro 的指派
+    addChildComponent (i.env);
+    i.tabEnv.setButtonText ("ENV");
+    i.tabEnv.setTooltip ("Envelope follower: the louder the Audio In, the further it pushes whatever you map it to");
+    i.tabEnv.onClick = [this] { if (impl->tabEnv.getToggleState()) { impl->page = 2; resized(); } };
+    for (auto* b : { &i.tabLfo, &i.tabMac, &i.tabEnv })
+    {
+        addAndMakeVisible (b);
+        b->setClickingTogglesState (true);
+        b->setRadioGroupId (77);
+    }
+    i.hTabWheel.setButtonText ("WHEEL"); i.hTabBlend.setButtonText ("BLEND");
+    i.hTabWheel.setTooltip ("The wheel: one LFO hands each band from track to track");
+    i.hTabBlend.setTooltip ("Other ways for the tracks to merge. All at 0 = the wheel alone");
+    for (auto* b : { &i.hTabWheel, &i.hTabBlend }) { addAndMakeVisible (b); b->setClickingTogglesState (true); b->setRadioGroupId (79); }
+    i.hTabWheel.setToggleState (true, juce::dontSendNotification);
+    i.hTabWheel.onClick = [this] { if (impl->hTabWheel.getToggleState()) { impl->dealPage = 0; resized(); } };
+    i.hTabBlend.onClick = [this] { if (impl->hTabBlend.getToggleState()) { impl->dealPage = 1; resized(); } };
+    i.dealListen.slider.setTooltip ("Listen to the sound instead of the clock. Right: each band goes to whichever track is loudest there. Left: to the quietest (tracks fill each other's holes). Centre = wheel only. The wheel still leans the choice");
+    i.dealCross.slider.setTooltip ("Each track takes on the spectral shape of the others while keeping its own detail: the tracks become one sound instead of taking turns");
+    i.dealDrift.slider.setTooltip ("Every band's wheel turns at its own speed (up to 30 % apart), so the pattern takes a very long time to repeat");
+    i.dealSmear.slider.setTooltip ("A band that is handed away does not fade: it freezes and blurs into a tail");
+    i.dealSpace.slider.setTooltip ("Bands move across the stereo field as they change hands: in from the left, out to the right");
+    i.gTabTime.setButtonText ("TIME"); i.gTabTone.setButtonText ("TONE");
+    i.gTabTime.setTooltip ("When grains appear and how many: rate, size, jitter, density, which track, where in the sound");
+    i.gTabTone.setTooltip ("What each grain is like: its own envelope, filter, pitch, level, direction");
+    for (auto* b : { &i.gTabTime, &i.gTabTone }) { addAndMakeVisible (b); b->setClickingTogglesState (true); b->setRadioGroupId (78); }
+    i.gTabTime.setToggleState (true, juce::dontSendNotification);
+    i.gTabTime.onClick = [this] { if (impl->gTabTime.getToggleState()) { impl->grainPage = 0; resized(); } };
+    i.gTabTone.onClick = [this] { if (impl->gTabTone.getToggleState()) { impl->grainPage = 1; resized(); } };
+    i.grainAtk.slider.setTooltip ("How much of each grain is fade-in. 0 % = hard cut (clicks). Attack + Release under 100 % leaves a flat top = fuller, louder grains");
+    i.grainRel.slider.setTooltip ("How much of each grain is fade-out. 0 % = hard cut");
+    i.grainJitter.slider.setTooltip ("Grains leave the grid: each one is delayed by a random part of its slot. 0 % = machine gun, 100 % = rain. Same Seed = same rain every time");
+    i.grainDens.slider.setTooltip ("Chance that a slot actually plays a grain. Turn down for sparse, broken textures");
+    i.grainSizeRnd.slider.setTooltip ("Each grain is randomly shortened by up to this much");
+    i.grainLevelRnd.slider.setTooltip ("Each grain is randomly quieter by up to this much");
+    i.grainFiltRnd.slider.setTooltip ("Each grain gets its own cutoff, up to this many octaves above or below Freq");
+    i.grainFiltEnv.slider.setTooltip ("Cutoff follows the grain's own envelope: each grain opens (+) or closes (-) by this many octaves");
+    i.tabLfo.setButtonText ("LFO");
+    i.tabMac.setButtonText ("MAC");
+    i.tabMac.setTooltip ("Show where the four Macro knobs (M1-M4 at the top) are sent");
+    i.tabLfo.setToggleState (true, juce::dontSendNotification);
+    i.tabLfo.onClick = [this] { if (impl->tabLfo.getToggleState()) { impl->page = 0; resized(); } };
+    i.tabMac.onClick = [this] { if (impl->tabMac.getToggleState()) { impl->page = 1; resized(); } };
     for (juce::Component* c : std::initializer_list<juce::Component*> { &i.ring, &i.strip, &i.dealSync, &i.dealRate, &i.dealHz, &i.dealWave, &i.hardness,
-             &i.spread, &i.spreadMode, &i.depth, &i.grainOn, &i.grainSync, &i.grainRate, &i.grainHz, &i.grainSize, &i.chaos, &i.spray, &i.scatter,
-             &i.seed, &i.master, &i.play, &i.seqOn, &i.seqRate, &i.seqLen, &i.seqDepth, &i.cells, &i.allBtn, &i.pad })
+             &i.dealListen, &i.dealCross, &i.dealDrift, &i.dealSmear, &i.dealSpace,
+             &i.spread, &i.spreadMode, &i.depth, &i.grainOn, &i.grainSync, &i.grainRate, &i.grainHz, &i.grainSize, &i.chaos, &i.spray, &i.scatter, &i.grainRev, &i.grainShape, &i.grainPitchRnd, &i.grainScale,
+             &i.grainAtk, &i.grainRel, &i.grainJitter, &i.grainDens, &i.grainSizeRnd, &i.grainLevelRnd, &i.grainFiltType, &i.grainFiltHz, &i.grainFiltQ, &i.grainFiltRnd, &i.grainFiltEnv,
+             &i.seed, &i.master, &i.play, &i.meter, &i.seqOn, &i.seqRate, &i.seqLen, &i.seqSwing, &i.seqDepth, &i.cells, &i.allBtn, &i.rndBtn, &i.pad, &i.presets, &i.seqLP, &i.seqHP, &i.seqBits, &i.seqSR })
         addAndMakeVisible (c);
-    i.allBtn.setButtonText (u8 ("全部"));
+    addAndMakeVisible (i.presetBtn);
+    i.presetBtn.setTooltip ("Presets: the whole way of playing (every knob, LFO / Macro mappings, the sequence). They never touch the sounds you loaded, the windows, Mute, Audio In or Master. Click: pick one, or save your own");
+    i.presetBtn.onClick = [this]
+    {
+        juce::PopupMenu m;
+        // 內建：照分類排成子選單
+        juce::StringArray cats;
+        for (int n = 0; n < NongProcessor::numFactoryPresets(); ++n) cats.addIfNotAlreadyThere (NongProcessor::factoryPresetCategory (n));
+        m.addSectionHeader ("Factory");
+        for (const auto& c : cats)
+        {
+            juce::PopupMenu sub;
+            for (int n = 0; n < NongProcessor::numFactoryPresets(); ++n)
+                if (NongProcessor::factoryPresetCategory (n) == c) sub.addItem (1000 + n, NongProcessor::factoryPresetName (n), true, proc.presetName == NongProcessor::factoryPresetName (n));
+            m.addSubMenu (c, sub);
+        }
+        const auto users = NongProcessor::userPresets();
+        m.addSectionHeader ("Yours");
+        if (users.isEmpty()) m.addItem (1, "(none yet)", false);
+        for (int n = 0; n < users.size(); ++n) m.addItem (5000 + n, users[n], true, proc.presetName == users[n]);
+        m.addSeparator();
+        m.addItem (2, "Save as...");
+        if (users.contains (proc.presetName)) m.addItem (3, "Save over \"" + proc.presetName + "\"");
+        m.addItem (4, "Show presets folder");
+        juce::Component::SafePointer<NongEditor> safe (this);
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&impl->presetBtn), [safe, users] (int r)
+        {
+            if (safe == nullptr || r == 0) return;
+            auto& p = safe->proc;
+            if (r >= 5000) p.loadUserPreset (users[r - 5000]);
+            else if (r >= 1000) p.loadFactoryPreset (r - 1000);
+            else if (r == 3) p.saveUserPreset (p.presetName);
+            else if (r == 4) { NongProcessor::presetDir().createDirectory(); NongProcessor::presetDir().revealToUser(); }
+            else if (r == 2)
+            {
+                auto* w = new juce::AlertWindow ("Save preset", "Name for this preset. Same name = replace it.", juce::MessageBoxIconType::NoIcon, safe.getComponent());
+                w->addTextEditor ("name", NongProcessor::userPresets().contains (p.presetName) ? p.presetName : juce::String(), "");
+                w->addButton ("Save", 1, juce::KeyPress (juce::KeyPress::returnKey));
+                w->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+                w->enterModalState (true, juce::ModalCallbackFunction::create ([safe, w] (int ok)
+                {
+                    if (ok == 1 && safe != nullptr) safe->proc.saveUserPreset (w->getTextEditorContents ("name"));
+                }), true);
+            }
+        });
+    };
+    addAndMakeVisible (i.rndAll);
+    i.rndAll.setButtonText ("RND");
+    i.rndAll.setTooltip ("Nudges every knob a little, at random. Volumes and on/off switches are left alone. Right-click: how far, which sections, undo");
+    i.rndAll.onClick = [this] { proc.randomizeAll(); };
+    i.rndAll.onRight = [this]
+    {
+        juce::PopupMenu m;
+        const int cur = juce::roundToInt (proc.apvts.getRawParameterValue ("rndAmt")->load() * 100.0f);
+        m.addSectionHeader ("How far");
+        for (int pc : { 5, 10, 25, 50, 100 }) m.addItem (pc, juce::String (pc) + " %", true, pc == cur);
+        m.addSectionHeader ("Which sections");
+        const std::pair<int, const char*> secs[] = { { NongProcessor::RndTracks, "Tracks (window, speed, pitch, pan, phase)" }, { NongProcessor::RndFilters, "Track filters" },
+                                                     { NongProcessor::RndHandoff, "Handoff" }, { NongProcessor::RndGrain, "Grain" },
+                                                     { NongProcessor::RndLfo, "LFOs and Macro amounts" }, { NongProcessor::RndSeq, "Seq knobs" } };
+        for (const auto& sc : secs) m.addItem (1000 + sc.first, sc.second, true, (proc.rndMask & sc.first) != 0);
+        m.addSeparator();
+        m.addItem (2000, "Undo last RND", proc.canUndoRandomize());
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&impl->rndAll), [this] (int r)
+        {
+            if (r == 2000) proc.undoRandomize();
+            else if (r > 1000) { proc.rndMask ^= (r - 1000); proc.touched(); }
+            else if (r > 0) if (auto* prm = proc.apvts.getParameter ("rndAmt")) prm->setValueNotifyingHost ((float) r / 100.0f);
+        });
+    };
+    i.rndBtn.setButtonText ("Rnd");
+    i.rndBtn.setTooltip ("Randomise the GATE row (keeps each step's envelope). Each row also has its own R on the right");
+    i.rndBtn.onClick = [this] { proc.randomizeSeq(); };
+    i.allBtn.setTooltip ("On: the envelope panel edits every step. Off: click a step to select it, then edit only that one");
+    i.allBtn.setButtonText ("All");
     i.allBtn.setClickingTogglesState (true);
     i.allBtn.setToggleState (proc.seqAll, juce::dontSendNotification);
     i.allBtn.onClick = [this] { proc.seqAll = impl->allBtn.getToggleState(); };
     i.space.play = proc.apvts.getParameter ("play");
-    setSize (1360, 892);
+
+    // 每顆旋鈕是 LFO 的哪個去處：照參數的名字對（t3_pitch → 第 3 軌的 Pitch）
+    eachKnob (*this, [&] (Knob& k)
+    {
+        i.knobs.push_back (&k);
+        const bool perTrack = k.paramId.length() > 3 && k.paramId[0] == 't' && k.paramId[2] == '_' && k.paramId[1] >= '1' && k.paramId[1] <= '4';
+        const auto name = perTrack ? k.paramId.substring (3) : k.paramId;
+        for (int t = MNone + 1; t < kNumTargets; ++t)
+            if (name == modSpec (t).id && perTrack == perTrackTarget (t))
+            {
+                k.target = t;
+                k.track = perTrack ? k.paramId[1] - '1' : -1;
+            }
+        // 軌道上的旋鈕：點了 = 四條都推（之後在那一格的小框切 All／1／2／3／4）；Alt-點 = 只推這一條
+        k.onPick = [this] (Knob& kk, bool alt) { proc.assignMod (kk.target, perTrackTarget (kk.target) && alt ? kk.track : -1); };
+    });
+    if (proc.wrapperType == juce::AudioProcessor::wrapperType_Standalone)
+        for (const auto& a : juce::JUCEApplicationBase::getCommandLineParameterArray())
+        {
+            if (a.startsWith ("--click=")) i.testClicks = juce::StringArray::fromTokens (a.substring (8), ";", "");
+            if (a.startsWith ("--scale=")) proc.uiScale = a.substring (8).getFloatValue();   // 測試用：開起來就是這個縮放
+        }
+    // 視窗可以拉：右下角拖，整個介面等比例縮放（0.6 到 1.5 倍），大小跟著 set 存
+    const float sc = juce::jlimit (0.6f, 1.5f, proc.uiScale);   // 先讀：下面設限制時視窗會先被撐到最小，那一下會改到 uiScale
+    setResizable (true, true);
+    getConstrainer()->setFixedAspectRatio (1360.0 / 940.0);
+    setResizeLimits (816, 564, 2040, 1410);
+    setSize (juce::roundToInt (1360.0f * sc), juce::roundToInt (940.0f * sc));
     startTimerHz (30);
     timerCallback();
 }
@@ -1043,45 +2205,88 @@ NongEditor::~NongEditor()
 void NongEditor::paint (juce::Graphics& g)
 {
     g.fillAll (kBg);
+    g.addTransform (juce::AffineTransform::scale ((float) getWidth() / 1360.0f));   // 版面一律照 1360×940 排，再整個縮放
     g.setColour (kText);
     g.setFont (juce::Font (juce::FontOptions (22.0f, juce::Font::bold)));
     g.drawText (u8 ("弄"), 14, 6, 40, 30, juce::Justification::centredLeft);
-    g.setColour (kDim);
-    g.setFont (juce::Font (juce::FontOptions (12.0f)));
-    g.drawText (u8 ("拖音檔進軌道　·　點波形：窗跳過去　·　拖窗／邊緣　·　Shift 拖：畫新的窗　·　滾輪縮放　·　濾波器：拖點，滾輪改 Q　·　序列：點／拖格子，拖包絡的點　·　旋鈕點兩下歸零")
-                    + (proc.wrapperType == juce::AudioProcessor::wrapperType_Standalone ? u8 ("　·　空白鍵暫停") : juce::String()),
-                56, 6, getWidth() - 70 - 124, 30, juce::Justification::centredLeft);
-
-    for (auto box : { impl->ringBox, impl->dealBox, impl->grainBox, impl->seqBox })
+    for (auto box : { impl->ringBox, impl->dealBox, impl->grainBox, impl->seqBox, impl->lfoBox })
     {
         g.setColour (kPanel);
         g.fillRoundedRectangle (box.toFloat(), 5.0f);
     }
     g.setColour (kDim);
     g.setFont (juce::Font (juce::FontOptions (12.0f, juce::Font::bold)));
-    g.drawText (u8 ("換手"), impl->dealBox.reduced (10, 6), juce::Justification::topLeft);
-    g.drawText (u8 ("粒子"), impl->grainBox.reduced (10, 6), juce::Justification::topLeft);
-    g.drawText (u8 ("相位"), impl->ringBox.reduced (10, 6), juce::Justification::topLeft);
+    g.drawText ("HANDOFF", impl->dealBox.reduced (10, 6), juce::Justification::topLeft);
+    g.drawText ("GRAIN", impl->grainBox.reduced (10, 6), juce::Justification::topLeft);
+    g.drawText ("Pitch / Scan / Count: on each track", impl->grainBox.reduced (10, 6), juce::Justification::topRight);
+    g.drawText ("PHASE", impl->ringBox.reduced (10, 6), juce::Justification::topLeft);
 }
 
 void NongEditor::resized()
 {
     auto& i = *impl;
-    auto r = getLocalBounds().reduced (8);
-    i.play.setBounds (r.removeFromTop (32).removeFromRight (112).withTrimmedBottom (5));
+    // 版面一律照 1360×940 排；視窗被拉大拉小時，每個元件整個等比例縮放
+    const float sc = (float) getWidth() / 1360.0f;
+    if (getWidth() > 100) proc.uiScale = sc;
+    for (auto* c : getChildren())
+        if (dynamic_cast<juce::ResizableCornerComponent*> (c) == nullptr) c->setTransform (juce::AffineTransform::scale (sc));
+    auto r = juce::Rectangle<int> (0, 0, 1360, 940).reduced (8);
+    auto topBar = r.removeFromTop (32);
+    i.play.setBounds (topBar.removeFromRight (112).withTrimmedBottom (5));
+    topBar.removeFromRight (8);
+    i.meter.setBounds (topBar.removeFromRight (128).withTrimmedBottom (5));
+    topBar.removeFromLeft (48);
+    topBar = topBar.withTrimmedBottom (6).withTrimmedTop (1);
+    i.scenes.setBounds (topBar.removeFromLeft (SceneBar::kCell * kScenes + 90));
+    topBar.removeFromLeft (8);
+    i.morph.setBounds (topBar.removeFromLeft (112));
+    topBar.removeFromLeft (14);
+    for (auto* m : i.macBars) { m->setBounds (topBar.removeFromLeft (70)); topBar.removeFromLeft (4); }
+    topBar.removeFromLeft (8);
+    i.freeze.setBounds (topBar.removeFromLeft (60));
+    topBar.removeFromLeft (4);
+    i.rndAll.setBounds (topBar.removeFromLeft (42));
+    topBar.removeFromLeft (8);
+    topBar.removeFromRight (8);
+    i.presetBtn.setBounds (topBar);
     auto bottom = r.removeFromBottom (226);
-    i.seqBox = r.removeFromBottom (92).withTrimmedTop (4);
+    i.seqBox = r.removeFromBottom (140).withTrimmedTop (4);
     {
         auto b = i.seqBox.reduced (8, 6);
-        i.seqOn.setBounds (b.removeFromLeft (66).withSizeKeepingCentre (58, 30));
-        i.seqRate.setBounds (b.removeFromLeft (76).reduced (2, 6));
-        i.seqLen.setBounds (b.removeFromLeft (62).reduced (3, 1));
-        i.seqDepth.setBounds (b.removeFromLeft (62).reduced (3, 1));
-        b.removeFromLeft (8);
-        i.pad.setBounds (b.removeFromRight (300));
-        i.allBtn.setBounds (b.removeFromRight (58).withSizeKeepingCentre (46, 24));
-        b.removeFromRight (2);
-        i.cells.setBounds (b.reduced (0, 5));
+        // 左邊：上排是開關、一格多長、預設；下排是六顆旋鈕（步數、深度，和 glitch 四排各自的量）
+        auto left = b.removeFromLeft (336);
+        auto top = left.removeFromTop (left.getHeight() / 2 - 4);
+        i.seqOn.setBounds (top.removeFromLeft (62).withSizeKeepingCentre (54, 28));
+        i.seqRate.setBounds (top.removeFromLeft (78).reduced (2, 6));
+        i.presets.setBounds (top.reduced (2, 6));
+        const int kw = left.getWidth() / 7;
+        for (auto* k : { &i.seqLen, &i.seqSwing, &i.seqDepth, &i.seqLP, &i.seqHP, &i.seqBits, &i.seqSR }) k->setBounds (left.removeFromLeft (kw).reduced (2, 0));
+        b.removeFromLeft (4);
+        i.pad.setBounds (b.removeFromRight (270).withTrimmedTop (30));
+        auto col = b.removeFromRight (54).withTrimmedTop (30).withSizeKeepingCentre (44, 54);
+        i.allBtn.setBounds (col.removeFromTop (24));
+        i.rndBtn.setBounds (col.removeFromBottom (24));
+        i.cells.setBounds (b.reduced (0, 2));
+    }
+    // 四顆總 LFO：在軌道和序列中間，一顆一格
+    i.lfoBox = r.removeFromBottom (190).withTrimmedTop (4);
+    {
+        auto b = i.lfoBox.reduced (8, 6);
+        auto tabs = b.removeFromLeft (38).withSizeKeepingCentre (36, 92);
+        i.tabLfo.setBounds (tabs.removeFromTop (28));
+        i.tabEnv.setBounds (tabs.removeFromBottom (28));
+        i.tabMac.setBounds (tabs.withSizeKeepingCentre (36, 28));
+        i.env.setBounds (b.withWidth (b.getWidth() / 2).reduced (6, 0));
+        i.env.setVisible (i.page == 2);
+        const int w = b.getWidth() / kLfos;
+        for (int n = 0; n < kLfos; ++n)
+        {
+            const auto cellArea = b.removeFromLeft (w).reduced (6, 0);
+            i.lfos[n]->setBounds (cellArea);
+            i.macs[n]->setBounds (cellArea);
+            i.lfos[n]->setVisible (i.page == 0);
+            i.macs[n]->setVisible (i.page == 1);
+        }
     }
     const int lh = r.getHeight() / kTracks;
     for (auto* l : i.lanes) l->setBounds (r.removeFromTop (lh).reduced (0, 2));
@@ -1096,50 +2301,173 @@ void NongEditor::resized()
         auto b = i.dealBox.reduced (8).withTrimmedTop (18);
         auto stripArea = b.removeFromRight (380);
         i.strip.setBounds (stripArea.reduced (4, 2));
+        auto head = i.dealBox.reduced (8, 4).removeFromTop (18).withTrimmedLeft (70);
+        i.hTabWheel.setBounds (head.removeFromLeft (52));
+        head.removeFromLeft (3);
+        i.hTabBlend.setBounds (head.removeFromLeft (52));
         auto row1 = b.removeFromTop (b.getHeight() / 2), row2 = b;
-        const int w = row1.getWidth() / 4;
-        i.dealSync.setBounds (row1.removeFromLeft (w).withSizeKeepingCentre (56, 24));
-        auto rate = row1.removeFromLeft (w).reduced (2, 6);
-        i.dealRate.setBounds (rate);
-        i.dealHz.setBounds (rate);
-        i.dealWave.setBounds (row1.removeFromLeft (w).reduced (2, 6));
-        i.spreadMode.setBounds (row1.removeFromLeft (w).reduced (2, 6));
-        const int w2 = row2.getWidth() / 3;
-        i.hardness.setBounds (row2.removeFromLeft (w2).reduced (4, 2));
-        i.spread.setBounds (row2.removeFromLeft (w2).reduced (4, 2));
-        i.depth.setBounds (row2.removeFromLeft (w2).reduced (4, 2));
+        const bool pg0 = i.dealPage == 0;
+        for (juce::Component* c : std::initializer_list<juce::Component*> { &i.dealSync, &i.dealRate, &i.dealHz, &i.dealWave, &i.spreadMode, &i.hardness, &i.spread, &i.depth, &i.dealOffset, &i.dealHold }) c->setVisible (pg0);
+        for (juce::Component* c : std::initializer_list<juce::Component*> { &i.dealListen, &i.dealCross, &i.dealDrift, &i.dealSmear, &i.dealSpace }) c->setVisible (! pg0);
+        if (pg0)
+        {
+            const int w = row1.getWidth() / 4;
+            i.dealSync.setBounds (row1.removeFromLeft (w).withSizeKeepingCentre (78, 24));
+            auto rate = row1.removeFromLeft (w).reduced (2, 6);
+            i.dealRate.setBounds (rate);
+            i.dealHz.setBounds (rate);
+            i.dealWave.setBounds (row1.removeFromLeft (w).reduced (2, 6));
+            i.spreadMode.setBounds (row1.removeFromLeft (w).reduced (2, 6));
+            const int w2 = row2.getWidth() / 5;
+            i.hardness.setBounds (row2.removeFromLeft (w2).reduced (2, 2));
+            i.spread.setBounds (row2.removeFromLeft (w2).reduced (2, 2));
+            i.depth.setBounds (row2.removeFromLeft (w2).reduced (2, 2));
+            i.dealOffset.setBounds (row2.removeFromLeft (w2).reduced (2, 2));
+            i.dealHold.setBounds (row2.withSizeKeepingCentre (52, 24));
+        }
+        else
+        {
+            // 上排：誰拿到頻段的規則（聽聲音、揉在一起）；下排：疊在上面的（不重複、拖尾巴、在空間裡走）
+            const int w = row1.getWidth() / 2;
+            i.dealListen.setBounds (row1.removeFromLeft (w).reduced (2, 2));
+            i.dealCross.setBounds (row1.reduced (2, 2));
+            const int w2 = row2.getWidth() / 3;
+            i.dealDrift.setBounds (row2.removeFromLeft (w2).reduced (2, 2));
+            i.dealSmear.setBounds (row2.removeFromLeft (w2).reduced (2, 2));
+            i.dealSpace.setBounds (row2.reduced (2, 2));
+        }
     }
     bottom.removeFromLeft (6);
 
     i.grainBox = bottom;
     {
+        auto head = i.grainBox.reduced (8, 4).removeFromTop (18).withTrimmedLeft (50);
+        i.gTabTime.setBounds (head.removeFromLeft (44));
+        head.removeFromLeft (3);
+        i.gTabTone.setBounds (head.removeFromLeft (44));
         auto b = i.grainBox.reduced (8).withTrimmedTop (18);
         auto row1 = b.removeFromTop (b.getHeight() / 2), row2 = b;
-        const int w = row1.getWidth() / 5;
-        i.grainOn.setBounds (row1.removeFromLeft (w).withSizeKeepingCentre (60, 30));
-        i.grainSync.setBounds (row1.removeFromLeft (w).withSizeKeepingCentre (56, 24));
-        auto rate = row1.removeFromLeft (w).reduced (2, 6);
-        i.grainRate.setBounds (rate);
-        i.grainHz.setBounds (rate);
-        i.grainSize.setBounds (row1.removeFromLeft (w).reduced (4, 2));
-        i.master.setBounds (row1.removeFromLeft (w).reduced (4, 2));
-        const int w2 = row2.getWidth() / 5;
-        i.chaos.setBounds (row2.removeFromLeft (w2).reduced (4, 2));
-        i.spray.setBounds (row2.removeFromLeft (w2).reduced (4, 2));
-        i.scatter.setBounds (row2.removeFromLeft (w2).reduced (4, 2));
-        i.seed.setBounds (row2.removeFromLeft (w2).reduced (4, 2));
+        const int w = row1.getWidth() / 6;
+        const bool pg0 = i.grainPage == 0;
+        // 兩頁都有：Grain 開關（最左）、Master（最右）
+        for (juce::Component* c : std::initializer_list<juce::Component*> { &i.grainSync, &i.grainRate, &i.grainHz, &i.grainSize, &i.grainJitter, &i.grainDens, &i.chaos, &i.grainSizeRnd, &i.spray, &i.scatter, &i.seed }) c->setVisible (pg0);
+        for (juce::Component* c : std::initializer_list<juce::Component*> { &i.grainFiltType, &i.grainFiltHz, &i.grainFiltQ, &i.grainScale, &i.grainAtk, &i.grainRel, &i.grainLevelRnd, &i.grainRev, &i.grainPitchRnd, &i.grainFiltRnd, &i.grainFiltEnv }) c->setVisible (! pg0);
+        i.grainShape.setVisible (false);   // 被 Attack／Release 取代；參數還在，舊專案和已經指過去的 LFO 照舊
+        i.grainOn.setBounds (row1.removeFromLeft (w).withSizeKeepingCentre (56, 30));
+        const int w2 = row2.getWidth() / 7;
+        if (pg0)
+        {
+            i.grainSync.setBounds (row1.removeFromLeft (w).withSizeKeepingCentre (62, 24));
+            auto rate = row1.removeFromLeft (w).reduced (2, 6);
+            i.grainRate.setBounds (rate);
+            i.grainHz.setBounds (rate);
+            i.grainSize.setBounds (row1.removeFromLeft (w).reduced (2, 2));
+            row1.removeFromLeft (w);
+            for (auto* k : { &i.grainJitter, &i.grainDens, &i.chaos, &i.grainSizeRnd, &i.spray, &i.scatter, &i.seed }) k->setBounds (row2.removeFromLeft (w2).reduced (1, 2));
+        }
+        else
+        {
+            i.grainFiltType.setBounds (row1.removeFromLeft (w).reduced (1, 6));
+            i.grainFiltHz.setBounds (row1.removeFromLeft (w).reduced (2, 2));
+            i.grainFiltQ.setBounds (row1.removeFromLeft (w).reduced (2, 2));
+            i.grainScale.setBounds (row1.removeFromLeft (w).reduced (1, 6));
+            for (auto* k : { &i.grainAtk, &i.grainRel, &i.grainLevelRnd, &i.grainRev, &i.grainPitchRnd, &i.grainFiltRnd, &i.grainFiltEnv }) k->setBounds (row2.removeFromLeft (w2).reduced (1, 2));
+        }
+        i.master.setBounds (row1.reduced (2, 2));
     }
 }
 
 void NongEditor::timerCallback()
 {
+    if (impl->presetBtn.getButtonText() != proc.presetName) impl->presetBtn.setButtonText (proc.presetName);
     auto& i = *impl;
-    const bool ds = i.dealSync.getToggleState(), gs = i.grainSync.getToggleState();
-    i.dealRate.setVisible (ds);
-    i.dealHz.setVisible (! ds);
-    i.grainRate.setVisible (gs);
-    i.grainHz.setVisible (! gs);
-    for (auto* l : i.lanes) { l->repaint (l->wave.expanded (4).withLeft (0)); l->pad.repaint(); }
+    if (! i.testClicks.isEmpty() && ++i.testTick >= 60 && i.testTick % 15 == 0)
+    {
+        const auto f = juce::StringArray::fromTokens (i.testClicks[0], ",", "");
+        i.testClicks.remove (0);
+        const juce::Point<int> pt (f[0].getIntValue(), f[1].getIntValue());
+        if (auto* c = getComponentAt (pt))
+        {
+            const auto rel = c->getLocalPoint (this, pt).toFloat();
+            const juce::ModifierKeys mods (juce::ModifierKeys::leftButtonModifier | (f.size() > 2 ? juce::ModifierKeys::altModifier : 0));
+            const juce::MouseEvent e (juce::Desktop::getInstance().getMainMouseSource(), rel, mods, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                      c, c, juce::Time::getCurrentTime(), rel, juce::Time::getCurrentTime(), 1, false);
+            c->mouseDown (e);
+            c->mouseUp (e);
+        }
+    }
+    const bool ds = i.dealSync.isSync, gs = i.grainSync.isSync;
+    i.dealRate.setVisible (ds && i.dealPage == 0);
+    i.dealHz.setVisible (! ds && i.dealPage == 0);
+    i.grainRate.setVisible (gs && i.grainPage == 0);
+    i.grainHz.setVisible (! gs && i.grainPage == 0);
+    for (auto* l : i.lanes) { l->tick(); l->repaint (l->wave.expanded (4).withLeft (0)); l->pad.repaint(); }
+    for (auto* l : i.lfos) l->tick();
+    for (auto* m : i.macs) m->tick();
+    i.env.tick();
+    i.scenes.tick();
+    i.morph.bar.updateText();
+    i.meter.tick();
+
+    // 現在沒作用的控制變暗（還是可以轉，只是提醒你它現在聽不到）
+    {
+        auto dim = [] (juce::Component& c, bool active) { const float a = active ? 1.0f : 0.32f; if (c.getAlpha() != a) c.setAlpha (a); };
+        const bool grain = i.grainOn.getToggleState(), seq = i.seqOn.getToggleState();
+        int sounding = 0;
+        for (auto* l : i.lanes) sounding += l->hasContent() && ! l->mute.getToggleState() ? 1 : 0;
+        for (juce::Component* c : std::initializer_list<juce::Component*> { &i.grainSync, &i.grainRate, &i.grainHz, &i.grainSize, &i.chaos, &i.spray, &i.scatter, &i.grainRev, &i.grainShape, &i.grainPitchRnd, &i.grainScale,
+               &i.grainAtk, &i.grainRel, &i.grainJitter, &i.grainDens, &i.grainSizeRnd, &i.grainLevelRnd, &i.grainFiltType }) dim (*c, grain);
+        {
+            const bool gf = grain && i.grainFiltType.box.getSelectedItemIndex() > 0;
+            for (juce::Component* c : std::initializer_list<juce::Component*> { &i.grainFiltHz, &i.grainFiltQ, &i.grainFiltRnd, &i.grainFiltEnv }) dim (*c, gf);
+        }
+        for (auto* l : i.lanes)
+        {
+            dim (*l->knobs[4], grain);   // Count
+            { const bool fxOn = l->fxType->box.getSelectedItemIndex() > 0; dim (*l->knobs[6], fxOn); dim (*l->knobs[7], fxOn); }
+            // 開粒子時 Speed 只管讀的位置走多快，不動音高（跟 Pitch 分開）：換個名字讓人看得到
+            const bool g2 = grain && l->knobs[4]->slider.getValue() >= 1.0;
+            const char* nm = g2 ? "Scan" : "Speed";
+            if (l->knobs[3]->label.getText() != nm)
+            {
+                l->knobs[3]->label.setText (nm, juce::dontSendNotification);
+                l->knobs[3]->slider.setTooltip (g2 ? "Grain on: how fast the read position travels through the sound. It does not change pitch (Pitch does). 0 = stay on one spot, negative = backwards"
+                                            : "Playback speed. Without Grain it also shifts pitch, like a turntable; turn Grain on and Speed / Pitch become independent");
+            }
+        }
+        for (juce::Component* c : std::initializer_list<juce::Component*> { &i.seqRate, &i.seqLen, &i.seqSwing, &i.seqDepth, &i.seqLP, &i.seqHP, &i.seqBits, &i.seqSR, &i.cells, &i.pad, &i.presets }) dim (*c, seq);
+        for (juce::Component* c : std::initializer_list<juce::Component*> { &i.dealSync, &i.dealRate, &i.dealHz, &i.dealWave, &i.hardness, &i.spread, &i.spreadMode, &i.depth, &i.strip, &i.ring, &i.dealListen, &i.dealCross, &i.dealDrift, &i.dealSmear, &i.dealSpace }) dim (*c, sounding >= 2);
+    }
+
+    // 每顆旋鈕：滑鼠在上面時顯示數值；有 LFO 推它就畫出推的範圍和現在的位置；有一格 LFO 在等的時候變成可以點
+    const bool armed = proc.mapLfo >= 0;
+    const auto& view = proc.engine.view;
+    for (auto* k : i.knobs)
+    {
+        k->tick();
+        k->setArmed (armed);
+        if (k->target == MNone) continue;
+        float amount = 0.0f, now = 0.0f;
+        int first = -1;
+        for (int l = 0; l < kSources; ++l)
+            for (int n = 0; n < kSlots; ++n)
+            {
+                const auto& m = proc.mods[l][n];
+                if (m.target.load() != k->target) continue;
+                const int trk = m.track.load();
+                if (k->track >= 0 && trk >= 0 && trk != k->track) continue;
+                const float a = i.pAmt[l][n]->load();
+                if (a == 0.0f) continue;
+                if (l < kLfos) { amount += std::abs (a) * i.pDepth[l]->load(); now += a * view.lfo[l][k->track >= 0 ? k->track : kTracks].load(); }
+                else if (l < kEnvSrc) { amount += std::abs (a); now += a * i.pMac[l - kLfos]->load(); }   // Macro：值就是旋鈕的位置
+                else { amount += std::abs (a); now += a * proc.envValue.load(); }                        // 音量跟隨
+                if (first < 0) first = l;
+            }
+        const float push = proc.morphPush (k->target, k->track);   // 場景漸變也畫在旋鈕上
+        if (push != 0.0f) { amount = juce::jmax (amount, std::abs (push)); now += push; }
+        k->setMod (first >= 0 || push != 0.0f, amount, now, first >= 0 ? kSrcCol[first] : juce::Colour (0xfff08a4b));
+    }
+    i.presets.tick();
 
     // 獨立版：空白鍵 = 暫停／繼續。在 Live 裡不接鍵盤，空白鍵還是 Live 的。
     if (i.keyTarget == nullptr && isShowing() && proc.wrapperType == juce::AudioProcessor::wrapperType_Standalone)

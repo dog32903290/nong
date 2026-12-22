@@ -10,6 +10,8 @@ B=~/Library/Caches/nong-build
 A="$B/Nong_artefacts/Release"
 export PATH="/opt/homebrew/bin:$PATH"
 
+# Xcode 更新後還沒同意授權條款時，系統的編譯器會被擋住：改用 Command Line Tools
+/usr/bin/c++ --version >/dev/null 2>&1 || export DEVELOPER_DIR=/Library/Developer/CommandLineTools
 cmake -G Ninja -S . -B "$B" -DCMAKE_BUILD_TYPE=Release -DNONG_INSTALL=OFF
 cmake --build "$B" --target Nong_Standalone Nong_VST3 Nong_AU
 
