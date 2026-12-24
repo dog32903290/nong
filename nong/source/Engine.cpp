@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace nong
 {
@@ -11,6 +12,7 @@ const double kPi = 3.14159265358979323846;
 const int kCtlEvery = 32;          // 每 32 個取樣點更新一次 LFO
 const int kEnvSize = 2048;
 const double kJitterHz = 6.0;      // Jitter 一秒換幾次方向
+const int kTapeTail = 9600;       // 鎖住的帶子後面多留多長給接縫用（48k 約 0.2 秒）
 const int kRecFade = 128;          // 鎖住／放開錄音帶時，接縫淡出淡入幾個取樣點
 
 // 固定的亂數：同樣的（編號、第幾個、用途）永遠得到同一個值，所以每次播放都一樣
@@ -49,16 +51,40 @@ inline float softClip (float x)
     const float y = t + (1.0f - t) * std::tanh ((a - t) / (1.0f - t));
     return x < 0 ? -y : y;
 }
+
+// 四分之一圈的 sin（0..1 → 0..1），查表：粒子很多時每個取樣點都要算
+struct QuarterSine
+{
+    float t[514];
+    QuarterSine() { for (int i = 0; i < 514; ++i) t[i] = (float) std::sin (0.5 * kPi * std::min (512, i) / 512.0); }
+    float operator() (float u) const { const float x = u * 512.0f; const int i = (int) x; return t[i] + (t[i + 1] - t[i]) * (x - (float) i); }
+};
+const QuarterSine kQSin;
+
+// 交疊時新舊兩邊各多大聲。a：1 = 還沒開始，0 = 換完。
+// 直線：兩邊是同一段聲音時音量才會平；不相干的兩段會在中間凹 3 dB，所以接口用等音量的（cos／sin），再照兩邊有多像修正。
+inline void fadeGains (float a, bool pow, float inK, float rho, float& gi, float& go)
+{
+    if (! pow) { gi = 1.0f - a; go = a; return; }
+    a = std::clamp (a, 0.0f, 1.0f);
+    go = kQSin (a); gi = kQSin (std::min (1.0f, (1.0f - a) * inK));   // cos (x) = sin (90° - x)
+    if (rho != 0.0f)
+    {
+        const float e = gi * gi + go * go, k = std::sqrt (e / std::max (0.05f, e + 2.0f * rho * gi * go));
+        gi *= k; go *= k;
+    }
+}
 } // namespace
 
 ViewState::ViewState()
 {
     for (int t = 0; t < kTracks; ++t)
     {
-        playhead[t] = 0.0f; winStart[t] = 0.0f; winLen[t] = 1.0f; level[t] = 0.0f; filtFreq[t] = 1000.0f;
+        playhead[t] = 0.0f; skipping[t] = false; levelDb[t] = 0.0f; winStart[t] = 0.0f; winLen[t] = 1.0f; level[t] = 0.0f; filtFreq[t] = 1000.0f;
         for (int b = 0; b < kBands; ++b) share[t][b] = 0.0f;
     }
     dealPhase = 0.0f;
+    for (int t = 0; t < kTracks; ++t) ballSpin[t] = ballPull[t] = ballLfo[t] = 0.0f;
     for (int l = 0; l < kLfos; ++l) { lfoPhase[l] = 0.0f; for (auto& v : lfo[l]) v = 0.0f; }
     seqStep = -1;
     seqEnv = 0.0f;
@@ -69,7 +95,8 @@ ViewState::ViewState()
     tapeGen = 0;
     outPeak = 0.0f;
     grainsNow = 0;
-    for (int i = 0; i < kLiveCols; ++i) { liveMn[i] = 0.0f; liveMx[i] = 0.0f; }
+    for (int k = 0; k < kTapes; ++k) { tapeFrom[k] = 0; for (int i = 0; i < kLiveCols; ++i) { liveMn[k][i] = 0.0f; liveMx[k][i] = 0.0f; } }
+    for (auto& v : tapeOf) v = -1;
     for (auto& g : grains) { g.pos = 0.0f; g.track = -1; g.stamp = 0; }
     grainCount = 0;
 }
@@ -166,6 +193,11 @@ void Engine::prepare (double sampleRate)
 {
     sr = sampleRate;
     for (auto& f : fx) f.prepare (sampleRate);
+    for (auto& f : lvl) f.prepare (sampleRate);
+    for (auto& f : echo) f.prepare (sampleRate);
+    room.prepare (sampleRate);
+    for (auto& t : trk) for (auto& c : t) c.assign (kBins, {});
+    for (auto& t : trkOla) for (auto& c : t) c.assign (kFFT, 0.0f);
 
     window.resize (kFFT);
     for (int i = 0; i < kFFT; ++i)
@@ -214,13 +246,15 @@ void Engine::prepare (double sampleRate)
     for (auto& r : gainSlow) for (auto& v : r) v = 0.0f;
     scatterSeed = 0;
     // 錄音帶：只有第一次、或取樣率變了才清空。Live 重新準備播放時，鎖住的那段聲音要留著。
-    if (liveBuf[0].size() != (size_t) kLiveLen || liveSr != sampleRate)
+    if (tape[0].ch[0] == nullptr || liveSr != sampleRate)
     {
-        for (auto& c : liveBuf) c.assign (kLiveLen, 0.0f);
-        liveWritten = 0;
+        for (auto& k : tape) for (auto& c : k.ch) c.reset (static_cast<float*> (std::calloc ((size_t) kLiveLen, sizeof (float))));
+        for (int k = 0; k < kTapes; ++k) { tapeOn[k] = false; tapeFrom[k] = 0; view.tapeFrom[k] = 0; }
+        liveWritten = tapeEnd = 0;
+        tailLeft = 0;
         liveSr = sampleRate;
     }
-    for (auto& c : rpBuf) c.assign (kRpLen, 0.0f);
+    for (auto& b : gb) for (auto& c : b.rp) c.assign (kRpLen, 0.0f);
     fxK = 1.0 - std::exp (-1.0 / (0.002 * sr));
     reset();
 }
@@ -231,35 +265,100 @@ void Engine::reset()
         for (auto& c : tr) std::fill (c.begin(), c.end(), 0.0f);
     for (auto& c : ola) std::fill (c.begin(), c.end(), 0.0f);
     for (auto& g : grains) g.active = false;
-    for (auto& s : st) { s.needsSeek = true; s.fade = 0.0f; s.gainL = s.gainR = 0.0f; s.filtSnap = true; }
+    for (auto& s : st) { s.needsSeek = true; s.fade = 0.0f; s.gainL = s.gainR = 0.0f; s.filtSnap = true; s.filtX = 0.0f; s.cont = false; s.in = 1.0f; s.srcHold = 0; s.slip = 0.0; s.fPow = false; s.lsOk = false; }
+    for (auto& x : tail) x.left = 0;
+    started = wasGrain = false; grainTail = 0;
     ringPos = hopCount = olaPos = ctlCount = 0;
-    lastGrainK = -1;
+    lastGrainK = -1; lastGrain = -1; grainJumped = false;
     lfoResync = true;
     grainResync = dealResync = true;
-    for (int t = 0; t < kTracks; ++t) { liveOn[t] = false; eff[t] = src[t]; }
+    for (int t = 0; t < kTracks; ++t) { tapeOf[t] = -1; eff[t] = src[t]; }
     for (auto& r : bandE) for (auto& v : r) v = 0.0f;
     for (auto& r : bandNow) for (auto& v : r) v = 0.0f;
     for (auto& v : driftAcc) v = 0.0;
+    orbit.reset();
+    holdWas = holdJump = false;
     grainWaiting = false;
+    smearStale = true;
     for (auto& f : fx) f.reset();
+    for (auto& f : lvl) f.reset();
+    for (auto& f : echo) f.reset();
+    room.reset();
+    for (int t = 0; t < kTracks; ++t) { sendOn[t] = false; sendDrain[t] = 0; dMix[t] = rMix[t] = 0.0f; for (auto& c : trkOla[t]) std::fill (c.begin(), c.end(), 0.0f); }
     rpActive = false; rpFade = 1.0f; rpW = 0;
     onLP = onHP = onBT = onSR = false;
     mLP = mHP = mBT = mSR = 0.0;
-    for (auto& c : zLP) for (auto& k : c) k[0] = k[1] = 0.0;
-    for (auto& c : zHP) for (auto& k : c) k[0] = k[1] = 0.0;
+    for (auto& b : gb)
+    {
+        b.from = 0;
+        for (auto& c : b.zLP) for (auto& k : c) k[0] = k[1] = 0.0;
+        for (auto& c : b.zHP) for (auto& k : c) k[0] = k[1] = 0.0;
+    }
     envStage = EnvIdle;
     envLvl = seqMix = 0.0;
+    wetZ = 1.0;
     seqLast = kNoStep;
+}
+
+// Live 停了、聲音也淡完了：延遲、空間、粒子、還沒播完的全部清掉，下次開始才不會先冒出上一次的尾巴。
+// 帶子和 LEVEL 學到的音量留著（不然每次開始的第一秒都會忽大忽小）
+void Engine::hush()
+{
+    Leveler keep[kTracks];
+    for (int t = 0; t < kTracks; ++t) keep[t] = lvl[t];
+    reset();
+    for (int t = 0; t < kTracks; ++t) lvl[t] = keep[t];
 }
 
 void Engine::setSource (int t, const Source& s)
 {
     src[t] = s;
-    if (! liveOn[t]) eff[t] = s;
+    if (tapeOf[t] >= 0) return;   // 正在用 Audio In：檔案先放著，不打斷正在響的
+    letGo (t, true, true, false);
+    if (tail[t].left > 0 || started) st[t].srcHold = swapLen() + 1;
+    eff[t] = s;
     st[t].needsSeek = true;
     st[t].fade = 0.0f;
-    for (auto& g : grains)
-        if (g.track == t) g.active = false;
+    ctlCount = 0;            // 下一個取樣點就用新來源的窗，不要拿舊的位置去讀新的檔
+}
+
+// 這條軌道現在的聲音要換掉：連續的那條記下來淡出、粒子各自淡完，接下來的淡入
+// inLoop：在取樣迴圈裡叫的（這個取樣點的現場輸入已經寫進帶子了）；否則是在 block 開頭。差這一格就會多讀或少讀一個取樣點。
+void Engine::letGo (int t, bool withTail, bool cutGrains, bool inLoop)
+{
+    auto& s = st[t];
+    if (withTail && s.cont && ! s.needsSeek && eff[t].length >= 4)
+    {
+        auto& x = tail[t];
+        const double rel = eff[t].live && recording ? 1.0 : 0.0;   // 沒鎖的帶子：位置是相對於一直在走的「現在」
+        const double base = (eff[t].live ? (double) tapeEnd : 0.0) + (inLoop ? 0.0 : rel);
+        x.s = eff[t];
+        x.rate = s.rate * s.pitchRatio; x.head = base + s.head + s.slip + x.rate - rel;
+        x.old = base + s.oldHead; x.oldRate = s.oldRate + rel;
+        x.fade = s.fade; x.fadeLen = s.fadeLen; x.fPow = s.fPow; x.fInK = s.fInK; x.fRho = s.fRho; x.g = s.in >= 1.0f ? 1.0f : s.in * s.in * (3.0f - 2.0f * s.in);
+        x.left = swapLen();
+    }
+    if (cutGrains)
+        for (auto& g : grains)
+            if (g.active && g.track == t) { if (g.cut > 0) continue; if (s.needsSeek) g.active = false; else g.cut = swapLen(); }
+    if (started) s.in = 0.0f;
+}
+
+void Engine::renderTail (int t, float* out)
+{
+    auto& x = tail[t];
+    float l = readOn (x.s, 0, x.head), r = readOn (x.s, 1, x.head);
+    if (x.fade > 0.0f)
+    {
+        float gi, go;
+        fadeGains (x.fade / x.fadeLen, x.fPow, x.fInK, x.fRho, gi, go);
+        l = l * gi + readOn (x.s, 0, x.old) * go;
+        r = r * gi + readOn (x.s, 1, x.old) * go;
+        x.old += x.oldRate; x.fade -= 1.0f;
+    }
+    const float u = (float) x.left / (float) swapLen(), g = x.g * u * u * (3.0f - 2.0f * u);
+    out[0] += l * g; out[1] += r * g;
+    x.head += x.rate; --x.left;
 }
 
 float Engine::read (const Source& s, int c, double pos)
@@ -267,7 +366,7 @@ float Engine::read (const Source& s, int c, double pos)
     if (s.live)   // 一圈一直在寫的緩衝：太新（還沒寫到）或太舊（已經被蓋掉）的地方都是靜音
     {
         const double newest = (double) *s.written;
-        if (pos > newest - 3.0 || pos < newest - (double) (s.length - 8) || pos < 1.0) return 0.0f;
+        if (pos > newest - 3.0 || pos < newest - (double) (s.length - 8) || pos < (double) *s.from + 1.0) return 0.0f;
         const long long i = (long long) pos;
         const float f = (float) (pos - (double) i);
         const long long m = s.length - 1;
@@ -288,6 +387,209 @@ float Engine::read (const Source& s, int c, double pos)
     const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
     const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
     return ((c3 * f + c2) * f + c1) * f + y1;
+}
+
+void findLoopEnds (Source& s)
+{
+    s.loopA = 0.0; s.loopB = 0.0;
+    const int blk = (int) (0.05 * s.sampleRate);
+    const int n = blk > 0 ? s.length / blk : 0;           // 50 ms 一格
+    if (s.live || s.ch[0] == nullptr || n < 60) return;   // 不到 3 秒的不管
+    std::vector<float> e ((size_t) n);
+    for (int i = 0; i < n; ++i)
+    {
+        double x = 0.0;
+        for (int c = 0; c < 2; ++c) for (int k = i * blk; k < (i + 1) * blk; ++k) x += (double) s.ch[c][k] * s.ch[c][k];
+        e[(size_t) i] = (float) (x / (2.0 * blk));
+    }
+    const int edge = std::min (80, n / 5);                // 最長認到 4 秒、或整個檔的五分之一。更長的是慢慢長起來的音樂，不是淡入
+    std::vector<float> body (e.begin() + edge, e.end() - edge);
+    std::nth_element (body.begin(), body.begin() + (long) (body.size() / 10), body.end());
+    const float low = body[body.size() / 10];             // 檔案中間「安靜的時候」有多大聲
+    if (low < 1.0e-8f) return;                            // 中間本來就有靜音（-80 dB）：這是句子，不是一整片聲音
+    auto quiet = [&] (int a, int b) { return e[(size_t) a] < 0.16f * low && e[(size_t) b] < 0.4f * low; };   // 最邊邊低 8 dB 以上，旁邊那格也低
+    int a = 0, b = n;
+    if (quiet (0, 1))         while (a < edge && e[(size_t) a] < low) ++a;
+    if (quiet (n - 1, n - 2)) while (b > n - edge && e[(size_t) (b - 1)] < low) --b;
+    if (a >= edge) a = 0;                                 // 安靜得太久：不是淡入，是內容
+    if (b <= n - edge) b = n;
+    if (a == 0 && b == n) return;
+    s.loopA = (double) a * blk; s.loopB = b == n ? (double) s.length : (double) b * blk;
+}
+
+// ---------- 接口：窗尾接回窗頭 ----------
+// 以前：直線淡接 30 ms，而且窗到檔尾時後面沒有東西可讀，舊的那邊是空白，所以聽起來像淡出再淡入。
+// 現在：舊的走到盡頭就折回來繼續響；兩邊用等音量交疊；新的先偏幾毫秒，讓長音的波形對得上，不會互相抵消。
+
+float Engine::readOn (const Source& s, int c, double pos) const
+{
+    double lo = 0.0, hi = (double) s.length - 1.001;
+    if (s.live)
+    {
+        if (recording || tailLeft > 0) return read (s, c, pos);   // 還在寫：後面馬上就有東西
+        lo = std::max ((double) *s.from + 2.0, (double) (liveWritten - s.length + 9));
+        hi = (double) (liveWritten - tapeEnd > 2 * kRecFade ? liveWritten - kRecFade : tapeEnd) - 4.0;
+    }
+    if (pos < lo || pos > hi)
+    {
+        if (hi <= lo) return 0.0f;
+        pos = pos < lo ? 2.0 * lo - pos : 2.0 * hi - pos;
+        pos = std::clamp (pos, lo, hi);
+    }
+    return read (s, c, pos);
+}
+
+double Engine::wrapIn (int t, double rel) const
+{
+    const auto& s = st[t];
+    double x = std::fmod (rel - s.winStart, s.winLen);
+    if (x < 0.0) x += s.winLen;
+    return s.winStart + x;
+}
+
+// 找新的那邊要偏多少（最多 ±6 ms），在交疊正中間（at 個取樣點之後）兩邊的波形最接得上；順便量兩邊有多像
+void Engine::align (const Source& so, double base, double from, double to, double rate, double at, Seam& q) const
+{
+    constexpr int kSeg = 360, kLag = 72;                 // 12 kHz 看 30 ms，前後各找 6 ms
+    float a[kSeg], b[kSeg + 2 * kLag];
+    const double d = rate * sr / 12000.0, a0 = base + from + rate * at - d * (kSeg / 2), b0 = base + to + rate * at - d * (kSeg / 2 + kLag);
+    float ea = 1.0e-9f;
+    for (int i = 0; i < kSeg; ++i) { const double x = a0 + d * i; a[i] = readOn (so, 0, x) + readOn (so, 1, x); ea += a[i] * a[i]; }
+    for (int i = 0; i < kSeg + 2 * kLag; ++i) { const double x = b0 + d * i; b[i] = readOn (so, 0, x) + readOn (so, 1, x); }
+    float eb = 1.0e-9f, best = -9.0f, bestQ = 0.0f, zero = 0.0f;
+    for (int i = 0; i < kSeg; ++i) eb += b[i] * b[i];
+    int bestL = 0;
+    for (int l = 0; l <= 2 * kLag; ++l)
+    {
+        float c = 0.0f;
+        for (int i = 0; i < kSeg; ++i) c += a[i] * b[l + i];
+        const float v = c / std::sqrt (ea * std::max (1.0e-9f, eb)), pen = v - 0.1f * (float) std::abs (l - kLag) / (float) kLag;
+        if (l == kLag) zero = v;
+        if (pen > best) { best = pen; bestQ = v; bestL = l - kLag; }
+        if (l < 2 * kLag) eb += b[l + kSeg] * b[l + kSeg] - b[l] * b[l];
+    }
+    if (best < zero + 0.15f) { bestL = 0; bestQ = zero; }   // 差不多就不要動
+    q.slip = d * bestL;
+    q.rho = std::clamp (bestQ, -0.3f, 1.0f);
+}
+
+// 這個接口該怎麼接。from：舊的從哪裡繼續走；to：新的從哪裡開始；want：最長交疊幾個取樣點
+Engine::Seam Engine::makeSeam (const Source& so, double base, double from, double to, double rate, double want, bool isLoop) const
+{
+    Seam q;
+    q.len = std::max (16.0, want);
+    if (std::abs (rate) < 1.0e-4 || want < 0.0299 * sr || (so.live && tailLeft > 0)) return q;
+    const double f0 = base + from, t0 = base + to, h = rate > 0.0 ? 1.0 : -1.0;
+    if (isLoop)
+    {
+        // 本來就剪得剛好的 loop：頭尾的波形直接連得起來、兩邊一樣大聲 → 不要多此一舉
+        const double fa = f0 - (rate > 0.0 ? 1.0 : 0.0), tb = t0 - (rate > 0.0 ? 0.0 : 1.0);
+        bool ok = true;
+        float ef = 1.0e-9f, et = 1.0e-9f;
+        for (int c = 0; c < 2 && ok; ++c)
+        {
+            const float a1 = readOn (so, c, fa), a2 = readOn (so, c, fa - h), b1 = readOn (so, c, tb), b2 = readOn (so, c, tb + h);
+            float md = 0.0f;
+            for (int i = 0; i < 32; ++i) md += std::abs (readOn (so, c, fa - h * i) - readOn (so, c, fa - h * (i + 1))) + std::abs (readOn (so, c, tb + h * i) - readOn (so, c, tb + h * (i + 1)));
+            md /= 64.0f;
+            ok = md > 1.0e-6f && std::abs (b1 - (2.0f * a1 - a2)) < 1.5f * md && std::abs ((b2 - b1) - (a1 - a2)) < 1.5f * md;
+            for (int i = 0; i < 100; ++i) { const float x = readOn (so, c, fa - h * i * 0.0002 * sr), y = readOn (so, c, tb + h * i * 0.0002 * sr); ef += x * x; et += y * y; }
+        }
+        if (ok && ef < 4.0f * et && et < 4.0f * ef) { q.len = 64.0; q.pow = false; q.tight = true; return q; }
+    }
+    // 接口上有一下重音：舊的在它自己的下一下之前收完，新的在第一下之前就要全開，不然鼓點會被磨軟
+    constexpr int kMax = 20, kPts = 40;
+    const int n = std::clamp ((int) (want / (0.01 * sr)), 3, kMax);
+    float eo[kMax], en[kMax];
+    for (int i = 0; i < n; ++i)
+    {
+        float x = 0.0f, y = 0.0f;
+        for (int k = 0; k < kPts; ++k)
+        {
+            const double at = rate * ((double) i + (double) k / kPts) * 0.01 * sr;
+            for (int c = 0; c < 2; ++c) { const float u = readOn (so, c, f0 + at), v = readOn (so, c, t0 + at); x += u * u; y += v * v; }
+        }
+        eo[i] = x + 1.0e-7f; en[i] = y + 1.0e-7f;
+    }
+    auto onset = [&] (const float* e) -> double
+    {
+        float late = 0.0f, mx = 0.0f; int m = 0;
+        for (int i = n / 2; i < n; ++i) { late += e[i]; ++m; }
+        for (int i = 0; i < n; ++i) mx = std::max (mx, e[i]);
+        const float head = n > 6 ? (e[0] + e[1] + e[2]) / 3.0f : e[0];
+        if (head > 6.0f * late / (float) std::max (1, m)) return 0.005 * sr;
+        float sum = e[0];
+        for (int i = 1; i < n; ++i) { if (e[i] > 6.0f * sum / (float) i && e[i] > 0.25f * mx) return 0.01 * sr * i; sum += e[i]; }
+        return want;
+    };
+    const double out = std::min (want, onset (eo)), in = std::min (out, onset (en));
+    q.len = std::max (16.0, out);
+    q.inK = (float) (out / std::max (16.0, in));
+    if (in >= out && out >= 0.0299 * sr) align (so, base, from, to, rate, 0.5 * out, q);
+    return q;
+}
+
+// 窗的接口（尾接頭；倒著播 = 頭接尾）。窗和速度沒變，答案就一樣，記著不重算。
+const Engine::Seam& Engine::loopSeam (int t, const Params& p)
+{
+    auto& s = st[t];
+    const auto& so = eff[t];
+    const bool grain = isGrain (p, t), tidy = grain && s.coh > 0.5f;
+    const double rate = grain && ! tidy ? s.pitchRatio * so.sampleRate / sr : grain ? s.rate : s.rate * s.pitchRatio;
+    const double base = so.live ? (double) tapeEnd : 0.0, size = grain ? (double) p.grainSizeMs * 0.001 * sr : 0.0;
+    const double key[6] = { s.winStart, s.winLen, rate, base, size, tidy ? 1.0 : 0.0 };
+    if (s.lsOk && s.lsSrc == so.ch[0] && std::memcmp (key, s.lsKey, sizeof (key)) == 0) return s.ls;
+    const double e = s.winStart + s.winLen, from = rate > 0.0 ? e : s.winStart, to = rate > 0.0 ? s.winStart : e;
+    const double period = s.winLen / std::max (1.0e-4, std::abs (rate));
+    const bool atEnd = rate > 0.0 && e >= (so.live ? 0.0 : (double) so.length) - 2.0;
+    if (tidy && ! atEnd)
+    {   // 窗後面還有聲音：上一批粒子會自己讀過去、自己淡完，這裡只要把下一批對齊
+        s.ls = Seam();
+        align (so, base, from, to, rate, 0.5 * size, s.ls);
+    }
+    else
+    {
+        s.ls = makeSeam (so, base, from, to, rate, std::clamp (0.25 * period, 0.03 * sr, (grain && ! tidy ? 0.04 : 0.2) * sr), true);
+        if (grain && ! tidy) { s.ls.slip = 0.0; s.ls.rho = 0.0f; }
+    }
+    s.lsSrc = so.ch[0];
+    std::memcpy (s.lsKey, key, sizeof (key));
+    s.lsOk = ! (so.live && tailLeft > 0);
+    return s.ls;
+}
+
+void Engine::beginFade (int t, double old, double oldRate, const Seam& q)
+{
+    auto& s = st[t];
+    s.oldHead = old; s.oldRate = oldRate;
+    s.fadeLen = (float) std::max (16.0, q.len); s.fade = s.fadeLen;
+    s.fPow = q.pow; s.fInK = q.inK; s.fRho = q.rho;
+}
+
+void Engine::beginFade (int t, double old, double oldRate, double len)
+{
+    Seam q; q.len = len; q.pow = false;
+    beginFade (t, old, oldRate, q);
+}
+
+// 跳過去的地方就是現在的地方（差不到 10 ms）：不用再接一次，照現在讀的位置走
+bool Engine::sameSpot (int t, double old, double rate)
+{
+    auto& s = st[t];
+    if (std::abs (old - s.head) > 0.01 * sr * std::abs (rate)) return false;
+    s.slip = old - s.head;
+    return true;
+}
+
+void Engine::turnGen (int t, const Params& p, double old, bool mayAlign)
+{
+    auto& s = st[t];
+    ++s.gen;
+    s.slip = 0.0; s.genRho = 0.0f;
+    if (! mayAlign || s.coh <= 0.5f) return;
+    Seam q;
+    align (eff[t], eff[t].live ? (double) tapeEnd : 0.0, old, s.head, s.rate, 0.5 * p.grainSizeMs * 0.001 * sr, q);
+    s.slip = q.slip; s.genRho = q.rho;
 }
 
 void Engine::fft (std::complex<float>* a, bool inverse) const
@@ -327,7 +629,7 @@ const ModSpec kModSpecs[kNumTargets] = {
     { "spread",    "Band Spread",   0.0f,     1.0f,     0.5f,    false },
     { "dealDepth", "Handoff Depth", 0.0f,     1.0f,     0.5f,    false },
     { "grainHz",   "Grain Rate",    0.5f,     500.0f,   4.0f,    true  },
-    { "grainSize", "Grain Size",    5.0f,     2000.0f,  4.0f,    true  },
+    { "grainSize", "Grain Size",    5.0f,     10000.0f, 4.0f,    true  },
     { "chaos",     "Chaos",         0.0f,     1.0f,     0.5f,    false },
     { "spray",     "Spray",         0.0f,     2000.0f,  1000.0f, false },
     { "scatter",   "Scatter",       0.0f,     1.0f,     0.5f,    false },
@@ -366,6 +668,18 @@ const ModSpec kModSpecs[kNumTargets] = {
     { "dealHz",    "Handoff Rate",  0.01f,    40.0f,    4.0f,    true  },
     { "grainFiltQ","Grain Filter Q", 0.3f,    12.0f,    3.0f,    true  },
     { "seqSwing",  "Seq Swing",     0.0f,     1.0f,     0.5f,    false },
+    { "lvlAmt",    "Level Amount",  0.0f,     1.0f,     0.5f,    false },
+    { "dlyMs",     "Delay Time",    10.0f,    2000.0f,  3.0f,    true  },
+    { "dlyFb",     "Delay Feedback", 0.0f,    1.0f,     0.5f,    false },
+    { "dlyMix",    "Delay",         0.0f,     1.0f,     0.5f,    false },
+    { "revMix",    "Reverb",        0.0f,     1.0f,     0.5f,    false },
+    { "revDecay",  "Reverb Decay",  0.2f,     20.0f,    3.0f,    true  },
+    { "revTone",   "Reverb Tone",   0.0f,     1.0f,     0.5f,    false },
+    { "spin",      "Spin",          -2.0f,    0.75f,    1.0f,    false },
+    { "dealRoam",  "Roam",          0.0f,     1.0f,     0.5f,    false },
+    { "dealPull",  "Interplay",     0.0f,     1.0f,     1.0f,    false },
+    { "dealKick",  "Kick",          0.0f,     1.0f,     0.5f,    false },
+    { "seqWet",    "Seq Mix",       0.0f,     1.0f,     1.0f,    false },
 };
 }
 
@@ -383,6 +697,13 @@ float modValue (int target, float base, float m)
 void Engine::applyMods (const Params& in, double beat, double sec)
 {
     mp = in;
+    bool solo = false;
+    for (const auto& d : in.track) solo = solo || d.solo;
+    for (int t = 0; t < kTracks; ++t)
+    {
+        homePhase[t] = in.track[t].phase;
+        if (solo) mp.track[t].mute = ! in.track[t].solo;
+    }
     float val[kLfos][kTracks + 1];
     const double dt = (double) kCtlEvery / sr;
     for (int l = 0; l < kLfos; ++l)
@@ -443,7 +764,10 @@ void Engine::applyMods (const Params& in, double beat, double sec)
         auto& d = mp.track[t];
         push (MStart, d.start, t); push (MLength, d.length, t); push (MSpeed, d.speed, t); push (MPitch, d.pitch, t);
         push (MPan, d.pan, t); push (MPhase, d.phase, t); push (MFiltFreq, d.filtFreq, t); push (MFiltQ, d.filtQ, t);
-        push (MFxAmt, d.fxAmt, t); push (MFxMix, d.fxMix, t); push (MFiltGain, d.filtGain, t);
+        push (MFxAmt, d.fxAmt, t); push (MFxMix, d.fxMix, t); push (MFiltGain, d.filtGain, t); push (MSpin, d.spin, t);
+        push (MLevelAmt, d.levelAmt, t); push (MDlyMs, d.dlyMs, t); push (MDlyFb, d.dlyFb, t); push (MDlyMix, d.dlyMix, t); push (MRevMix, d.revMix, t);
+        // 沒鎖的 Audio In：窗貼著「現在」的話，長度被推時動的是左邊，右邊還是現在（不然一推就變成在聽過去）
+        if (d.live && recording && m[MLength][t] != 0.0f && in.track[t].start + in.track[t].length >= 0.999f) d.start += in.track[t].length - d.length;
         if (m[MGain][t] != 0.0f) d.gain = std::min (4.0f, d.gain * std::pow (10.0f, m[MGain][t] * modSpec (MGain).span / 20.0f));
         if (m[MCount][t] != 0.0f) d.count = (int) modValue (MCount, (float) d.count, m[MCount][t]);
     }
@@ -457,10 +781,13 @@ void Engine::applyMods (const Params& in, double beat, double sec)
     push (MGrainSizeRnd, mp.grainSizeRnd); push (MGrainLevelRnd, mp.grainLevelRnd);
     push (MGrainFiltHz, mp.grainFiltHz); push (MGrainFiltRnd, mp.grainFiltRnd); push (MGrainFiltEnv, mp.grainFiltEnv);
     push (MDealHz, mp.dealHz); push (MGrainFiltQ, mp.grainFiltQ); push (MSeqSwing, mp.seqSwing);
+    push (MRevDecay, mp.revDecay); push (MRevTone, mp.revTone);
     push (MDealListen, mp.dealListen); push (MDealCross, mp.dealCross); push (MDealDrift, mp.dealDrift); push (MDealSmear, mp.dealSmear); push (MDealSpace, mp.dealSpace);
+    push (MRoam, mp.dealRoam); push (MInterplay, mp.dealPull); push (MKick, mp.dealKick); push (MSeqWet, mp.seqWet);
     if (m[MMaster][0] != 0.0f) mp.master = std::min (2.0f, mp.master * std::pow (10.0f, m[MMaster][0] * modSpec (MMaster).span / 20.0f));
 }
 
+static bool retrigAt (const TrackParams& tp, double beat, double sec, double bpm, long long& k, double& elapsed);
 // 每 32 個取樣點：算每軌實際的窗、速度、濾波器（參數已經被 LFO 推過了）
 void Engine::control (const Params& p, double beat, double sec)
 {
@@ -469,7 +796,7 @@ void Engine::control (const Params& p, double beat, double sec)
         const auto& tp = p.track[t];
         auto& s = st[t];
         const auto& so = eff[t];
-        if (so.length < 4) { view.level[t] = 0.0f; continue; }
+        if (so.length < 4) { view.level[t] = 0.0f; view.skipping[t] = false; continue; }
 
         // 現場輸入：窗和讀取頭用「離錄音帶最新的地方多遠」來算（0 = 最新，-liveSpan = 最舊），窗的右邊 = 比較新
         const double L = so.live ? liveSpan : (double) so.length;
@@ -479,14 +806,69 @@ void Engine::control (const Params& p, double beat, double sec)
         start = std::clamp (start, 0.0, 1.0 - len);
         const double oldStart = s.winStart;
         s.winStart = start * L - (so.live ? L : 0.0);
+        s.winLen = std::max (8.0, len * L);
+        {
+            // 檔案自己的淡入淡出不算在 loop 裡。一樣長的檔多半是同一次錄的，要剪就一起剪，不然幾條會互相跑掉
+            double fa = 0.0, fb = 0.0;
+            bool any = false, off = so.live;
+            for (int u = 0; u < kTracks && ! off; ++u)
+            {
+                const auto& o = eff[u];
+                if (o.live || o.length != so.length || o.sampleRate != so.sampleRate) continue;
+                off = ! p.track[u].skipFades;
+                if (o.loopB <= 0.0) continue;
+                fa = any ? std::max (fa, o.loopA) : o.loopA; fb = any ? std::min (fb, o.loopB) : o.loopB;
+                any = true;
+            }
+            if (off || ! any) fa = fb = 0.0;
+            const double a = std::max (s.winStart, fa), b = std::min (s.winStart + s.winLen, fb);
+            const bool cut = fb > 0.0 && b - a > 0.5 * s.winLen && b - a < s.winLen;   // 窗就是開在那一小段上的話，照他開的
+            if ((cut || s.cut) && (fa != s.fa || fb != s.fb) && ! s.needsSeek)
+            {   // 邊界換了（開關、旁邊載了同一次錄的檔）：重新對到歌的位置，幾條才會還在一起
+                const bool busy = s.cont && s.fade > 0.0f;
+                if (busy) letGo (t, true, false, true);
+                s.soft = ! busy; s.needsSeek = true;
+            }
+            s.fa = fa; s.fb = fb; s.cut = cut;
+            if (cut) { s.winStart = a; s.winLen = b - a; }
+        }
         // 粒子模式：窗移到哪，讀取頭跟到哪。所以拖窗、或用 LFO 推位置，就是在刷這段聲音。
         if (isGrain (p, t) && ! s.needsSeek) s.head += s.winStart - oldStart;
-        s.winLen = std::max (8.0, len * L);
         s.rate = (double) tp.speed * so.sampleRate / sr;
         s.pitchRatio = std::pow (2.0, (double) tp.pitch / 12.0);
+        float tidy = 0.0f;
+        if (isGrain (p, t) && s.rate > 0.0 && p.grainPitchRnd < 0.01f && p.grainRev <= 0.0f && s.winLen / s.rate >= (double) p.grainSizeMs * 0.001 * sr)
+        {   // 相鄰兩顆讀的時刻差多少（毫秒以下才算整齊）
+            const double gap = p.grainSync ? (double) p.grainBeats * 60.0 / std::max (1.0, bpmNow) : 1.0 / std::max (0.01, (double) p.grainHz);
+            tidy = (float) std::clamp (1.0 - (std::abs ((double) tp.speed - s.pitchRatio) * gap + p.sprayMs * 0.001) / 0.0003, 0.0, 1.0);
+        }
+        s.coh = s.needsSeek ? tidy : s.coh + 0.08f * (tidy - s.coh);   // 補的音量不能一格一格跳
+        if (s.coh < 1.0e-3f) s.coh = 0.0f;
+
+        // 沒鎖：讀取頭貼著「現在」（窗的右緣）。粒子直接跟；連續的在 renderContinuous 裡用淡接跟。
+        if (so.live && recording && ! s.needsSeek)
+        {
+            const bool grain = isGrain (p, t);
+            if (s.toNow)
+            {
+                s.head = nowSpot (t, grain);
+                s.fadeLen = (float) std::max (16.0, 0.01 * sr); s.fade = grain ? 0.0f : s.fadeLen; s.fPow = false; s.slip = 0.0;
+            }
+            else if (grain && std::abs (s.rate - 1.0) < 1.0e-4) s.head = nowSpot (t, true);
+        }
+        s.toNow = false;
 
         // 濾波器：頻率（含 LFO）、Q、增益都稍微平滑，轉的時候不會有階梯聲
-        if (tp.filtType != s.filtType) { s.filtType = tp.filtType; s.filtSnap = true; }
+        if (tp.filtType != s.filtType && s.filtX <= 0.0f)
+        {
+            if (! s.needsSeek && started)   // 正在響：舊的那一組留著淡出
+            {
+                std::copy (std::begin (s.bq), std::end (s.bq), std::begin (s.bqOld));
+                std::memcpy (s.zOld, s.z, sizeof (s.z));
+                s.stagesOld = s.stages; s.filtX = 1.0f;
+            }
+            s.filtType = tp.filtType; s.filtSnap = true;
+        }
         if (s.filtType == FiltOff)
         {
             s.stages = 0;
@@ -513,8 +895,42 @@ void Engine::control (const Params& p, double beat, double sec)
             view.filtFreq[t] = (float) std::exp2 (s.fLog);
         }
 
-        view.winStart[t] = (float) start;
-        view.winLen[t] = (float) len;
+        // Retrig：到了時間就跳回窗的開頭（倒著播 = 窗尾），舊位置 5 ms 淡出
+        {
+            long long k = 0; double el = 0.0;
+            const bool rt = retrigAt (tp, beat, sec, bpmNow, k, el);
+            if (! s.needsSeek && ! (so.live && recording) && ((rt && k != s.retrigK) || tp.cueSerial != s.cueSerial))
+            {
+                const bool cue = tp.cueSerial != s.cueSerial;
+                const double oldHead = s.head, oldSlip = s.slip, old = oldHead + oldSlip, rate = s.rate * s.pitchRatio;
+                const float left = s.fade;
+                seek (t, p, sec, beat);
+                if (isGrain (p, t)) { if (cue || ! sameSpot (t, old, s.rate)) turnGen (t, p, old, ! cue); }
+                else if (! cue && sameSpot (t, old, rate)) s.fade = left;   // 窗剛好跟重播一樣長：人已經在那裡了，不要再接一次
+                else if (left > 0.0f)
+                {   // 上一次還沒接完：整個混好的聲音一起 10 ms 換掉
+                    const double now = s.head;
+                    s.head = oldHead; s.slip = oldSlip; s.fade = left;
+                    letGo (t, true, false, true);
+                    s.head = now; s.slip = 0.0; s.fade = 0.0f;
+                }
+                else
+                {
+                    // 半秒以內的 Retrig 是節奏，要俐落；一小節、兩小節的是 loop，接口要自然
+                    const double T = tp.retrigBeats > 0.0f ? (double) tp.retrigBeats * 60.0 / std::max (1.0, bpmNow) : (double) tp.retrigMs * 0.001;
+                    if (cue || T <= 0.51) beginFade (t, old, rate, 0.005 * sr);
+                    else
+                    {
+                        const Seam q = makeSeam (so, so.live ? (double) tapeEnd : 0.0, old, s.head, rate, std::min (0.2, 0.05 * T) * sr, false);
+                        beginFade (t, old, rate, q); s.slip = q.slip;
+                    }
+                }
+            }
+            s.retrigK = k; s.cueSerial = tp.cueSerial;
+        }
+        view.winStart[t] = (float) ((s.winStart + (so.live ? L : 0.0)) / L);
+        view.winLen[t] = (float) (s.winLen / L);
+        view.skipping[t] = s.cut;
         view.playhead[t] = (float) ((s.head + (so.live ? L : 0.0)) / L);
         view.level[t] = s.peak;
         s.peak *= 0.85f;
@@ -523,23 +939,93 @@ void Engine::control (const Params& p, double beat, double sec)
 }
 
 // 位置不連續時，把讀取頭放到「從頭播到現在應該在的地方」，這樣同一小節每次都一樣
-void Engine::seek (int t, const Params& p, double sec)
+// Retrig：現在是第幾次、這一次已經播了幾秒。沒開回傳 false。
+static bool retrigAt (const TrackParams& tp, double beat, double sec, double bpm, long long& k, double& elapsed)
+{
+    if (tp.retrigBeats > 0.0f)
+    {
+        const double pb = (double) tp.retrigBeats, q = std::floor (beat / pb + 1.0e-9);
+        k = (long long) q; elapsed = std::max (0.0, beat - q * pb) * 60.0 / std::max (1.0, bpm); return true;
+    }
+    if (tp.retrigBeats < 0.0f)
+    {
+        const double ps = std::max (0.005, (double) tp.retrigMs * 0.001), q = std::floor (sec / ps + 1.0e-9);
+        k = (long long) q; elapsed = std::max (0.0, sec - q * ps); return true;
+    }
+    return false;
+}
+
+void Engine::seek (int t, const Params& p, double sec, double beat)
 {
     auto& s = st[t];
-    if (eff[t].live && recording)   // 還在錄：從窗裡最新的地方開始（窗拉到最右邊 = 幾乎是直通）。鎖住之後就跟音檔一樣算。
-    {
-        s.head = s.winStart + std::max (0.0, s.winLen - 8.0);
-        s.fade = 0.0f;
-        s.needsSeek = false;
-        return;
-    }
+    const double old = s.head + s.slip;
+    s.fade = 0.0f;
+    s.slip = 0.0;
+    s.needsSeek = false;
+    const bool soft = s.soft;
+    s.soft = false;
+    if (eff[t].live && recording) { s.head = nowSpot (t, isGrain (p, t)); return; }   // 沒鎖：從現在開始。鎖住之後就跟音檔一樣算。
     const double perSec = s.rate * (isGrain (p, t) ? 1.0 : s.pitchRatio) * sr;
     // 鎖住的帶子：從鎖住那一刻的位置接著算，停了再播也還是對在同一拍上
-    double rel = eff[t].live ? std::fmod (s.lockRel + (sec - lockSec) * perSec, s.winLen) : std::fmod (sec * perSec, s.winLen);
+    const auto& tp = p.track[t];
+    // cue 點：按下 cue 的那一刻在 cue 點上，之後照速度往下走（到窗尾一樣繞回窗的開頭）
+    const bool cued = tp.cuePos >= 0.0f || tp.cueAt != 0.0;
+    double cueRel = 0.0;
+    if (tp.cuePos >= 0.0f)
+    {
+        const double L = eff[t].live ? liveSpan : (double) eff[t].length;
+        cueRel = std::clamp ((double) tp.cuePos * L - (eff[t].live ? L : 0.0) - s.winStart, 0.0, std::max (0.0, s.winLen - 1.0));
+    }
+    double rel = eff[t].live && ! cued ? std::fmod (s.lockRel + (sec - lockSec) * perSec, s.winLen) : std::fmod (cueRel + (sec - tp.cueAt) * perSec, s.winLen);
+    double el = 0.0;
+    if (retrigAt (tp, beat, sec, bpmNow, s.retrigK, el)) rel = std::fmod (cueRel + el * perSec, s.winLen);   // 從這一次重播的開頭（cue 點）算
     if (rel < 0.0) rel += s.winLen;
     s.head = s.winStart + rel;
-    s.fade = 0.0f;
-    s.needsSeek = false;
+    if (! soft) return;
+    // 歌跳了位置（Live 的 loop 回頭也是）：跟窗的接口一樣接
+    const double rate = perSec / sr;
+    if (isGrain (p, t)) { if (! sameSpot (t, old, rate)) turnGen (t, p, old, true); }
+    else if (std::abs (rate) < 1.0e-4) beginFade (t, old, rate, 0.01 * sr);
+    else if (! sameSpot (t, old, rate))
+    {
+        const Seam q = makeSeam (eff[t], eff[t].live ? (double) tapeEnd : 0.0, old, s.head, rate, 0.1 * sr, false);
+        beginFade (t, old, rate, q); s.slip = q.slip;
+    }
+}
+
+// 沒鎖的時候讀取頭該在哪：窗的右緣。連續播放又比原速快的，要退一段，不然馬上就追過現在。
+static double pitchSpan (double adv, double sr) { return std::max (0.06, 0.03 * adv) * sr; }
+
+double Engine::nowSpot (int t, bool grain) const
+{
+    const auto& s = st[t];
+    const double now = s.winStart + std::max (0.0, s.winLen - 8.0);
+    const double adv = grain ? s.rate - 1.0 : s.rate * s.pitchRatio - 1.0;
+    if (grain || adv < 1.0e-4) return now;
+    return std::abs (s.rate - 1.0) < 1.0e-4 ? now - pitchSpan (adv, sr) : s.winStart;   // 只動 Pitch：貼著現在；動了 Speed：從窗頭追上來
+}
+
+// 移調時每隔幾十毫秒要跳一次。跳到波形對得上的地方，淡接才不會一下大一下小。
+double Engine::matchSpot (const Source& s, double from, double to, int back) const
+{
+    constexpr int kMaxSeg = 4096;
+    float ref[kMaxSeg], cand[2 * kMaxSeg];
+    const int seg = std::min (kMaxSeg, (int) (0.01 * sr));
+    back = std::min (back, kMaxSeg);
+    const long long f0 = tapeEnd + (long long) from - seg, c0 = tapeEnd + (long long) to - back - seg, m = kLiveLen - 1;
+    if (f0 < 1 || c0 < 1) return to;
+    for (int i = 0; i < seg; ++i) ref[i] = s.ch[0][(size_t) ((f0 + i) & m)] + s.ch[1][(size_t) ((f0 + i) & m)];
+    for (int i = 0; i < seg + back; ++i) cand[i] = s.ch[0][(size_t) ((c0 + i) & m)] + s.ch[1][(size_t) ((c0 + i) & m)];
+    const int si = std::max (1, (int) (sr / 16000.0)), sj = std::max (1, (int) (sr / 24000.0));
+    double best = 0.0; int bestJ = back;
+    for (int j = back; j >= 0; j -= sj)
+    {
+        float c = 0.0f, e = 1.0e-9f;
+        for (int i = 0; i < seg; i += si) { c += ref[i] * cand[j + i]; e += cand[j + i] * cand[j + i]; }
+        const double q = c > 0.0f ? (double) c * c / e : 0.0;
+        if (q > best * 1.0001) { best = q; bestJ = j; }
+    }
+    return to - (double) (back - bestJ);
 }
 
 void Engine::renderContinuous (int t, float* out)
@@ -550,27 +1036,91 @@ void Engine::renderContinuous (int t, float* out)
     if (std::abs (rate) < 1.0e-4) { out[0] = out[1] = 0.0f; return; }
 
     // 現場輸入：緩衝自己每個取樣點往前一格，所以原速播放時讀取頭相對於「現在」是不動的
-    const double adv = so.live && recording ? rate - 1.0 : rate;
-    const double base = so.live ? (double) liveWritten : 0.0;
-    s.head += adv;
-    // 走出窗外（走到底，或窗被移走了）→ 繞回窗內，舊位置淡出、新位置淡入，不會爆音
-    if (s.head < s.winStart || s.head >= s.winStart + s.winLen)
+    const bool liveNow = so.live && recording;
+    double adv = liveNow ? rate - 1.0 : rate;
+    const double base = so.live ? (double) tapeEnd : 0.0;
+    if (liveNow && std::abs (s.rate - 1.0) < 1.0e-4)
     {
-        s.oldHead = s.head;
-        s.oldRate = adv;
-        double rel = std::fmod (s.head - s.winStart, s.winLen);
-        if (rel < 0.0) rel += s.winLen;
-        s.head = s.winStart + rel;
-        s.fadeLen = (float) std::max (16.0, std::min (0.03 * sr, 0.5 * s.winLen / std::abs (rate)));
-        s.fade = s.fadeLen;
+        // 沒鎖、Speed 沒動：一直改「現在」的聲音。讀取頭不離開窗的右緣；Pitch 用一小段來回跳著讀，跳的地方對齊波形。
+        if (std::abs (adv) < 1.0e-4) adv = 0.0;
+        s.head += adv;
+        if (s.fade <= 0.0f)
+        {
+            const double now = s.winStart + std::max (0.0, s.winLen - 8.0), span = pitchSpan (adv, sr), fl = 0.015 * sr;
+            bool jump = false;
+            if (adv == 0.0)     jump = std::abs (s.head - now) > 1.0;
+            else if (adv > 0.0) jump = s.head + adv * fl > now || s.head < now - 2.0 * span;
+            else                jump = s.head < now - span || s.head > now;
+            if (jump)
+            {
+                s.oldHead = s.head;
+                s.oldRate = adv;
+                s.head = adv == 0.0 ? now : matchSpot (so, s.head, adv > 0.0 ? now - span : now, (int) (0.012 * sr));
+                s.fade = s.fadeLen = (float) fl;
+                s.fPow = false;
+            }
+        }
+    }
+    else if (! liveNow && s.winLen / std::abs (rate) >= 0.06 * sr)
+    {
+        // 音檔、鎖住的帶子：走出窗外就接回另一頭（見「接口」）
+        s.head += adv;
+        const double e = s.winStart + s.winLen;
+        if (s.head < s.winStart || s.head >= e)
+        {
+            if (s.fade > 0.0f)
+            {   // 上一次還沒接完（窗正在被拖，或剛跳過位置）：剩下的 5 ms 內接完再說。head 照走，所以拍點不會跑掉
+                const float left = std::min (s.fade, (float) (0.005 * sr)), a = s.fade / s.fadeLen;
+                s.fadeLen = left / a; s.fade = left;
+            }
+            else
+            {
+                const double over = adv > 0.0 ? s.head - e : s.winStart - s.head, old = s.head + s.slip;
+                Seam q;
+                q.len = 0.03 * sr;
+                if (over >= 0.0 && over <= std::abs (adv) * (1.0 + 0.006 * sr)) q = loopSeam (t, mp);   // 自己走到底的；不然就是窗被移走了
+                s.head = wrapIn (t, s.head);
+                s.slip = q.slip;
+                beginFade (t, old, adv, q);
+            }
+        }
+    }
+    else
+    {
+        s.head += adv;
+        // 走出窗外（走到底，或窗被移走了）→ 繞回窗內，舊位置淡出、新位置淡入，不會爆音
+        double fl = std::min (0.03 * sr, 0.5 * s.winLen / std::abs (rate)), win = s.winLen;
+        if (liveNow && adv > 0.0) { fl = std::min (0.03 * sr, 0.25 * s.winLen / adv); win = std::max (8.0, s.winLen - 8.0 - adv * fl); }   // 淡出的那段也不能追過現在
+        if (s.head < s.winStart || s.head >= s.winStart + win)
+        {
+            if (s.fade > 0.0f && s.fadeLen > 16.5f)
+            {   // 窗正在被推，上一次還沒接完：先在 5 ms 內接完，不要中途丟掉（會爆）
+                const float left = std::min (s.fade, (float) (0.005 * sr)), a = s.fade / s.fadeLen;
+                s.fadeLen = std::max (17.0f, left / a); s.fade = a * s.fadeLen;
+            }
+            else
+            {
+            s.oldHead = s.head + s.slip;
+            s.oldRate = adv;
+            double rel = std::fmod (s.head - s.winStart, win);
+            if (rel < 0.0) rel += win;
+            s.head = s.winStart + rel;
+            s.slip = 0.0;
+            s.fadeLen = (float) std::max (16.0, fl);
+            s.fade = s.fadeLen;
+            s.fPow = liveNow && fl >= 0.02 * sr; s.fInK = 1.0f; s.fRho = 0.0f;
+            }
+        }
     }
 
-    float l = read (so, 0, base + s.head), r = read (so, 1, base + s.head);
+    const double at = base + s.head + s.slip;
+    float l = readOn (so, 0, at), r = readOn (so, 1, at);
     if (s.fade > 0.0f)
     {
-        const float a = s.fade / s.fadeLen;
-        l = l * (1.0f - a) + read (so, 0, base + s.oldHead) * a;
-        r = r * (1.0f - a) + read (so, 1, base + s.oldHead) * a;
+        float gi, go;
+        fadeGains (s.fade / s.fadeLen, s.fPow, s.fInK, s.fRho, gi, go);
+        l = l * gi + readOn (so, 0, base + s.oldHead) * go;
+        r = r * gi + readOn (so, 1, base + s.oldHead) * go;
         s.oldHead += s.oldRate;
         s.fade -= 1.0f;
     }
@@ -581,6 +1131,7 @@ void Engine::renderContinuous (int t, float* out)
 // 第 k 格：照「幾配幾」決定這格給哪條軌道
 void Engine::spawnGrain (const Params& p, long long k)
 {
+    lastGrain = -1;
     int total = 0;
     for (int t = 0; t < kTracks; ++t)
         if (eff[t].length >= 4) total += std::max (0, p.track[t].count);   // Count 0 的軌道不參加
@@ -612,9 +1163,16 @@ void Engine::spawnGrain (const Params& p, long long k)
     }
 
     const auto& so = eff[t];
+    lastGrain = (int) (g - grains.data());
+    g->src = so;
     g->active = true;
+    g->cut = 0;
     g->track = t;
-    g->pos = st[t].head + (double) (hash01 (p.seed, k, 3) * 2.0f - 1.0f) * p.sprayMs * 0.001 * so.sampleRate;
+    g->gen = st[t].gen;
+    g->xf = 0;
+    g->calm = 0;
+    g->loop = ! so.live || ! recording;
+    g->pos = st[t].head + st[t].slip + (double) (hash01 (p.seed, k, 3) * 2.0f - 1.0f) * p.sprayMs * 0.001 * so.sampleRate;
     g->rate = st[t].pitchRatio * so.sampleRate / sr;
     if (p.grainPitchRnd > 0.01f)
     {
@@ -639,19 +1197,26 @@ void Engine::spawnGrain (const Params& p, long long k)
     }
     g->len = std::max (16, (int) (p.grainSizeMs * 0.001 * sr));
     if (p.grainSizeRnd > 0.001f) g->len = std::max (16, (int) ((double) g->len * (1.0 - 0.95 * (double) (p.grainSizeRnd * hash01 (p.seed, k, 9)))));
+    if (g->loop && (g->pos < (so.live ? -liveSpan : 0.0) || g->pos >= (so.live ? 0.0 : (double) so.length))) g->pos = wrapIn (t, g->pos);   // Spray 抽到檔外面：接到窗的另一頭
     double viewPos = g->pos / (double) so.length;
-    if (so.live)
+    if (so.live && ! recording) { viewPos = (g->pos + liveSpan) / liveSpan; g->pos += (double) tapeEnd; }
+    else if (so.live)
     {
         // 這一格播完之前不能追過「現在」（還沒錄到），也不能掉到緩衝外面（已經被蓋掉）
-        const double w = recording ? 1.0 : 0.0;   // 錄音帶自己每個取樣點往前多少
+        const double w = 1.0;   // 錄音帶自己每個取樣點往前多少
         const double hi = -8.0 - std::max (0.0, g->rate - w) * g->len;
         const double lo = -liveSpan + std::max (0.0, w - g->rate) * g->len + 8.0;
         const double rel = std::min (hi, std::max (lo, g->pos));
         viewPos = (rel + liveSpan) / liveSpan;
-        g->pos = (double) liveWritten + rel;
+        g->pos = (double) tapeEnd + rel;
     }
     // 倒著播：從這一段的尾巴往回讀（讀到的是同一段聲音，所以上面算好的邊界照樣成立）
     if (p.grainRev > 0.0f && hash01 (p.seed, k, 6) < p.grainRev) { g->pos += g->rate * (double) (g->len - 1); g->rate = -g->rate; }
+    if (g->loop)
+    {
+        const double b = so.live ? (double) tapeEnd : 0.0;
+        if (g->pos - b >= (so.live ? 0.0 : (double) so.length)) g->pos = b + wrapIn (t, g->pos - b);
+    }
     {
         // 包絡：Attack、Release 各佔多少，中間是平的。舊的 Shape 留著當「往前或往後歪」（0.5 = 不歪），舊專案聲音不變
         if (p.grainAtk == 0.5f && p.grainRel == 0.5f) { g->atk = std::clamp (p.grainShape, 0.03f, 0.97f); g->rel = 1.0f - g->atk; }
@@ -687,6 +1252,34 @@ void Engine::spawnGrain (const Params& p, long long k)
     view.grainCount = n + 1;
 }
 
+int Engine::calmRun (const Grain& g) const
+{
+    double lo = 0.0, hi = (double) g.src.length - 3.0;
+    if (g.src.live) { hi = (double) tapeEnd - 5.0; lo = std::max ((double) tapeEnd - liveSpan, std::max ((double) *g.src.from + 2.0, (double) (liveWritten - g.src.length + 10))); }
+    const double room = g.rate > 0.0 ? hi - g.pos : g.pos - lo;
+    return (int) std::clamp (room / std::max (1.0e-6, std::abs (g.rate)) - 2.0, 0.0, 1.0e6);
+}
+
+// 粒子讀到檔（帶子）的盡頭：接到窗的另一頭繼續讀
+void Engine::turnGrain (Grain& g, const Params& p)
+{
+    const auto& so = eff[g.track];
+    const double b = g.src.live ? (double) tapeEnd : 0.0, lo = g.src.live ? b - liveSpan : 0.0, hi = g.src.live ? b : (double) g.src.length;
+    if (g.rate > 0.0 ? g.pos < hi : g.pos >= lo) return;
+    if (g.src.ch[0] != so.ch[0] || g.src.length != so.length) return;   // 音檔已經換掉了：這顆正在淡出，折回來就好
+    const auto& s = st[g.track];
+    const double to = b + wrapIn (g.track, g.pos - b), period = s.winLen / std::max (1.0e-4, std::abs (g.rate));
+    Seam q;
+    q.len = 0.04 * sr;
+    if (g.rate > 0.0 && b + s.winStart + s.winLen >= hi - 2.0) q = loopSeam (g.track, p);
+    g.alt = g.pos;
+    g.pos = to + q.slip;
+    g.xfLen = g.xf = std::max (16, (int) std::min (q.len, 0.25 * period));
+    g.xPow = q.pow; g.xInK = q.inK; g.xRho = q.rho;
+    const double head = b + s.head + s.slip;
+    g.gen = std::abs (g.pos - head) <= std::abs (g.alt - head) ? s.gen : s.gen + 1;   // 讀取頭可能差一個取樣點才繞回去
+}
+
 // 每 256 個取樣點：把四軌轉到頻譜，照換手 LFO 發牌，加總後轉回來
 void Engine::frame (const Params& p, double beat, double sec)
 {
@@ -720,8 +1313,40 @@ void Engine::frame (const Params& p, double beat, double sec)
         }
         lastDealPh = ph;
     }
+    const double turns = ph;
     ph += (double) p.dealOffset;
     view.dealPhase = (float) (ph - std::floor (ph));
+
+    // 球自己動：每條軌道的相位 = 旋鈕的位置，減掉球現在離家多遠（球畫在 0.5 − 相位）
+    double phase[kTracks];
+    {
+        Orbit::In q;
+        for (int t = 0; t < kTracks; ++t)
+        {
+            q.home[t] = 0.5 - (double) p.track[t].phase;
+            q.speed[t] = p.track[t].spin;
+            for (int u = 0; u < kTracks; ++u) q.line[t][u] = p.dealLine[t][u];
+        }
+        q.roam = p.dealRoam; q.pull = p.dealPull; q.kick = p.dealKick;
+        q.needle = ph; q.turns = turns; q.beat = beat;
+        q.perBeat = p.dealSync ? 1.0 / std::max (0.01, (double) p.dealBeats) : (double) p.dealHz * 60.0 / std::max (1.0, bpmNow);
+        q.backBeats = (double) p.dealBack;
+        q.hold = p.dealHold; q.held = p.ballHeld; q.seed = p.seed;
+        // HOLD 按著的時候歌跳了位置：球先不動，放開那一刻才對回去
+        holdJump = p.dealHold && (holdJump || dealJump);
+        q.jump = (dealJump && ! p.dealHold) || (holdWas && ! p.dealHold && (p.dealSync || holdWasJump));
+        holdWas = p.dealHold; holdWasJump = holdJump;
+        if (p.homeSerial != homeSeen) { homeSeen = p.homeSerial; orbit.goHome(); }
+        orbit.frame (q);
+        for (int t = 0; t < kTracks; ++t)
+        {
+            const double lfo = (double) homePhase[t] - (double) p.track[t].phase;
+            phase[t] = (double) p.track[t].phase - orbit.spin[t] - orbit.off[t];
+            view.ballSpin[t] = (float) (orbit.spin[t] - std::floor (orbit.spin[t]));
+            view.ballPull[t] = (float) orbit.off[t];
+            view.ballLfo[t] = (float) (lfo - std::floor (lfo));
+        }
+    }
 
     // 要聽聲音的幾種（Listen、Cross、Smear）：先把每條軌道的頻譜算好，量每個頻段有多少能量
     const bool needSpec = p.dealListen != 0.0f || p.dealCross > 0.0f || p.dealSmear > 0.0f;
@@ -778,7 +1403,7 @@ void Engine::frame (const Params& p, double beat, double sec)
         for (int i = 0; i < K; ++i)
         {
             const int t = act[i];
-            const double x = ph + (double) p.track[t].phase + (double) off + driftAcc[b];
+            const double x = ph + phase[t] + (double) off + driftAcc[b];
             raw[t] = std::pow (waveShape (p.dealWave, x, p.seed), hard);
             if (useSpace)
             {
@@ -865,10 +1490,10 @@ void Engine::frame (const Params& p, double beat, double sec)
     // Smear：份掉下來的時候，慢慢掉的那份和現在的份差多少 = 尾巴有多大聲
     float tail[kTracks][kBands + 1] = {};
     const float smRel = p.dealSmear > 0.0f ? (float) std::exp (-(double) kHop / (sr * (0.1 + 2.9 * (double) p.dealSmear))) : 0.0f;
-    // Smear 關著、這條軌道沒在播、或跳了位置：把留著的東西清掉，不然重開時會噴出舊聲音
+    // Smear 關著、這條軌道沒在播：把留著的東西清掉，不然重開時會噴出舊聲音。歌跳位置（loop 回頭）不清，尾巴要拖過去
     for (int t = 0; t < kTracks; ++t)
     {
-        bool on = p.dealSmear > 0.0f && ! dealJump;
+        bool on = p.dealSmear > 0.0f && ! smearStale;
         if (on) { on = false; for (int i = 0; i < K; ++i) on = on || act[i] == t; }
         if (! on && smearLive[t])
         {
@@ -877,6 +1502,7 @@ void Engine::frame (const Params& p, double beat, double sec)
             for (auto& ch : smearMag[t]) std::fill (ch.begin(), ch.end(), 0.0f);
         }
     }
+    smearStale = false;
     if (dealJump) smearRng = 12345u + (uint32_t) p.seed * 2654435761u;   // 從同一個位置開始播，尾巴的亂數也一樣
     if (p.dealSmear > 0.0f)
         for (int i = 0; i < K; ++i)
@@ -895,13 +1521,24 @@ void Engine::frame (const Params& p, double beat, double sec)
             for (int b = 0; b < kBands; ++b) gain[act[i]][b] *= xg[act[i]][b];
     static const auto kCS = [] { std::array<std::complex<float>, 256> a {}; for (int n = 0; n < 256; ++n) a[(size_t) n] = std::polar (1.0f, (float) (2.0 * kPi * n / 256.0)); return a; }();
 
+    // 有開延遲或空間的軌道：換手之後的聲音單獨留一份，不進加總
+    for (int t = 0; t < kTracks; ++t)
+    {
+        sendOn[t] = p.track[t].dlyMix > 0.0f || p.track[t].revMix > 0.0f || dMix[t] > 0.0f || rMix[t] > 0.0f;
+        if (! sendOn[t]) continue;
+        if (sendDrain[t] <= 0) gb[t].from = rpW;
+        sendDrain[t] = kFFT + kHop;
+        for (auto& c : trk[t]) std::fill (c.begin(), c.end(), std::complex<float> {});
+    }
+
     for (int c = 0; c < 2; ++c)
     {
-        auto& A = acc[c];
-        std::fill (A.begin(), A.end(), std::complex<float> {});
+        auto& sum = acc[c];
+        std::fill (sum.begin(), sum.end(), std::complex<float> {});
         for (int i = 0; i < K; ++i)
         {
             const int t = act[i];
+            auto& A = sendOn[t] ? trk[t][c] : sum;
             if (needSpec)
             {
                 const auto& S = spec[t][c];
@@ -937,13 +1574,78 @@ void Engine::frame (const Params& p, double beat, double sec)
                 A[(size_t) k] += work[(size_t) k] * g;
             }
         }
-        for (int k = 1; k < kFFT / 2; ++k) A[(size_t) (kFFT - k)] = std::conj (A[(size_t) k]);
-        fft (A.data(), true);
+        for (int k = 1; k < kFFT / 2; ++k) sum[(size_t) (kFFT - k)] = std::conj (sum[(size_t) k]);
+        fft (sum.data(), true);
         const float norm = 0.5f / (float) kFFT;   // 反轉換的 1/N，加上四層重疊的 1/2
         auto& o = ola[(size_t) c];
         for (int n = 0; n < kFFT; ++n)
-            o[(size_t) ((olaPos + n) % kFFT)] += A[(size_t) n].real() * window[(size_t) n] * norm;
+            o[(size_t) ((olaPos + n) % kFFT)] += sum[(size_t) n].real() * window[(size_t) n] * norm;
     }
+    for (int t = 0; t < kTracks; ++t)
+    {
+        if (! sendOn[t]) continue;
+        // 左右都是實數，塞在同一次反轉換裡（實部 = 左、虛部 = 右），一條只多花一次 FFT
+        const auto& L = trk[t][0]; const auto& R = trk[t][1];
+        const std::complex<float> j (0.0f, 1.0f);
+        work[0] = { L[0].real(), R[0].real() };
+        work[kFFT / 2] = { L[kFFT / 2].real(), R[kFFT / 2].real() };
+        for (int k = 1; k < kFFT / 2; ++k)
+        {
+            work[(size_t) k] = L[(size_t) k] + j * R[(size_t) k];
+            work[(size_t) (kFFT - k)] = std::conj (L[(size_t) k]) + j * std::conj (R[(size_t) k]);
+        }
+        fft (work.data(), true);
+        const float norm = 0.5f / (float) kFFT;
+        for (int n = 0; n < kFFT; ++n)
+        {
+            const size_t at = (size_t) ((olaPos + n) % kFFT);
+            const float w = window[(size_t) n] * norm;
+            trkOla[t][0][at] += work[(size_t) n].real() * w;
+            trkOla[t][1][at] += work[(size_t) n].imag() * w;
+        }
+    }
+}
+
+// 一個取樣點：每條軌道（換手、glitch 之後）→ 閘門 → 自己的延遲 → 大家共用的空間。回傳有沒有聲音要加
+bool Engine::sends (const Params& p, float (*bus)[2], const bool* use, float gate, double bps, float* out)
+{
+    bool any = false;
+    float in[2] = {};
+    out[0] = out[1] = 0.0f;
+    const float k = (float) fxK * 0.25f;   // 約 8 ms
+    auto glide = [k] (float& z, float want) { z += k * (want - z); if (std::abs (want - z) < 1.0e-4f) z = want; };
+    for (int t = 0; t < kTracks; ++t)
+    {
+        if (! use[t] && ! echo[t].ringing()) continue;
+        any = true;
+        const auto& d = p.track[t];
+        glide (dMix[t], std::clamp (d.dlyMix, 0.0f, 1.0f));
+        glide (rMix[t], std::clamp (d.revMix, 0.0f, 1.0f));
+        float y[2] = { bus[t][0] * gate, bus[t][1] * gate };
+        if (dMix[t] > 0.0f || echo[t].ringing())
+        {
+            double len = d.dlyBeats > 0.0f ? (double) d.dlyBeats / bps : (double) d.dlyMs * 0.001 * sr;
+            while (len > (double) (Echo::kLen - 16)) len *= 0.5;   // 很慢的歌放不下一小節：砍半，還是在拍子上
+            const float wet = kQSin (dMix[t]), dry = kQSin (1.0f - dMix[t]);
+            const float x[2] = { y[0] * wet, y[1] * wet };
+            float e[2];
+            echo[t].process (x, len, d.dlyFb, e);
+            y[0] = y[0] * dry + e[0]; y[1] = y[1] * dry + e[1];
+        }
+        const float wet = kQSin (rMix[t]), dry = kQSin (1.0f - rMix[t]);
+        for (int c = 0; c < 2; ++c) { in[c] += y[c] * wet; out[c] += y[c] * dry; }
+    }
+    if (any || room.ringing())
+    {
+        if (in[0] != 0.0f || in[1] != 0.0f || room.ringing())
+        {
+            float w[2];
+            room.process (in, p.revDecay, p.revTone, w);
+            out[0] += w[0]; out[1] += w[1];
+        }
+        any = true;
+    }
+    return any;
 }
 
 // 一個取樣點的 glitch。每種效果開關時用 2 ms 淡入淡出，不會爆音；全部關著時聲音原樣通過。
@@ -988,100 +1690,129 @@ void Engine::fireStep (const Params& p, int n, long long idx, double gateEndBeat
     }
 }
 
-void Engine::glitch (float* x, const Params& p)
+void Engine::glitch (float (*xs)[2], const bool* use, const Params& p)
 {
-    const long long mask = kRpLen - 1;
-    rpBuf[0][(size_t) (rpW & mask)] = x[0];
-    rpBuf[1][(size_t) (rpW & mask)] = x[1];
+    const long long mask = kRpLen - 1, now = rpW;
 
     // 重複：第一段照常播（同時錄著），之後一直重播那一段；每段的頭尾很短地收一下
+    float g = 1.0f;
+    long long from = -1;
     if (rpActive)
     {
         const int k = rpCount % rpSlice;
         const float f = (float) std::min (64, rpSlice / 4);
-        float g = std::min (1.0f, (float) (rpSlice - k) / f);
-        if (rpCount >= rpSlice)
-        {
-            g = std::min (g, (float) (k + 1) / f);
-            x[0] = rpBuf[0][(size_t) ((rpStart + k) & mask)] * g;
-            x[1] = rpBuf[1][(size_t) ((rpStart + k) & mask)] * g;
-        }
-        else { x[0] *= g; x[1] *= g; }
+        g = std::min (1.0f, (float) (rpSlice - k) / f);
+        if (rpCount >= rpSlice) { g = std::min (g, (float) (k + 1) / f); from = rpStart + k; }
         ++rpCount;
     }
-    else if (rpFade < 1.0f)
-    {
-        x[0] *= rpFade; x[1] *= rpFade;
-        rpFade += 1.0f / 64.0f;
-    }
+    else if (rpFade < 1.0f) { g = rpFade; rpFade += 1.0f / 64.0f; }
     ++rpW;
 
     auto smooth = [this] (double& m, bool on) { m += ((on ? 1.0 : 0.0) - m) * fxK; if (! on && m < 1.0e-4) m = 0.0; };
     smooth (mLP, onLP); smooth (mHP, onHP); smooth (mBT, onBT); smooth (mSR, onSR);
+    const float q = mBT > 0.0 ? std::exp2 (std::clamp (p.seqBits, 1.0f, 16.0f) - 1.0f) : 1.0f;
+    bool latch = false;
+    if (mSR > 0.0)
+    {
+        srPhase += std::clamp ((double) p.seqSR, 100.0, sr) / sr;
+        if (srPhase >= 1.0) { srPhase -= std::floor (srPhase); latch = true; }
+    }
+    else srPhase = 1.0;
 
-    auto filt = [] (const Biquad& q, double z[2][2], double v)
+    auto filt = [] (const Biquad& bq, double z[2][2], double v)
     {
         for (int k = 0; k < 2; ++k)   // 同一段跑兩次 = 24 dB
         {
-            const double y = q.b0 * v + z[k][0];
-            z[k][0] = q.b1 * v - q.a1 * y + z[k][1];
-            z[k][1] = q.b2 * v - q.a2 * y;
+            const double y = bq.b0 * v + z[k][0];
+            z[k][0] = bq.b1 * v - bq.a1 * y + z[k][1];
+            z[k][1] = bq.b2 * v - bq.a2 * y;
             v = y;
         }
         return v;
     };
-    for (int c = 0; c < 2; ++c)
+    for (int n = 0; n <= kTracks; ++n)
     {
-        if (mLP > 0.0) x[c] += (float) (mLP * (filt (gLP[0], zLP[c], x[c]) - x[c]));
-        if (mHP > 0.0) x[c] += (float) (mHP * (filt (gHP[0], zHP[c], x[c]) - x[c]));
-        if (mBT > 0.0)
+        if (! use[n]) continue;
+        auto& b = gb[n];
+        float* x = xs[n];
+        for (int c = 0; c < 2; ++c)
         {
-            const float q = std::exp2 (std::clamp (p.seqBits, 1.0f, 16.0f) - 1.0f);
-            x[c] += (float) mBT * (std::round (x[c] * q) / q - x[c]);
+            b.rp[c][(size_t) (now & mask)] = x[c];
+            if (from >= 0) x[c] = from >= b.from ? b.rp[c][(size_t) (from & mask)] : 0.0f;
+            x[c] *= g;
+            if (mLP > 0.0) x[c] += (float) (mLP * (filt (gLP[0], b.zLP[c], x[c]) - x[c]));
+            if (mHP > 0.0) x[c] += (float) (mHP * (filt (gHP[0], b.zHP[c], x[c]) - x[c]));
+            if (mBT > 0.0) x[c] += (float) mBT * (std::round (x[c] * q) / q - x[c]);
+            if (mSR > 0.0)
+            {
+                if (latch) b.srHold[c] = x[c];
+                x[c] += (float) mSR * (b.srHold[c] - x[c]);
+            }
         }
     }
-    if (mSR > 0.0)
-    {
-        srPhase += std::clamp ((double) p.seqSR, 100.0, sr) / sr;
-        if (srPhase >= 1.0) { srPhase -= std::floor (srPhase); srHold[0] = x[0]; srHold[1] = x[1]; }
-        x[0] += (float) mSR * (srHold[0] - x[0]);
-        x[1] += (float) mSR * (srHold[1] - x[1]);
-    }
-    else srPhase = 1.0;
 }
 
-// 鎖住：記下這一刻在歌的哪裡、每軌讀取頭在哪（之後跳位置才對得回來），把帶子最後一小段淡掉
+// 鎖住：記下這一刻在歌的哪裡、每軌讀取頭在哪（之後跳位置才對得回來）。
+// 帶子的長度停在這一刻，但緩衝再多寫一小段：正在響的粒子本來就在讀「現在」，要有東西讓它讀完，不然一鎖就破一個洞。
 void Engine::lockTape (double sec)
 {
     recording = false;
     lockSec = sec;
-    for (auto& s : st) s.lockRel = s.head - s.winStart;
-    for (int k = 0; k < kRecFade && k < liveWritten; ++k)
-        for (auto& c : liveBuf) c[(size_t) ((liveWritten - 1 - k) & (kLiveLen - 1))] *= (float) k / (float) kRecFade;
+    tapeEnd = liveWritten;
+    view.liveWritten = tapeEnd;
+    double need = kTapeTail;
+    for (const auto& g : grains)
+        if (g.active && g.src.live && g.pos + g.rate * (double) (g.len - g.age) > (double) tapeEnd - 8.0) need = std::max (need, (double) (g.len - g.age + kRecFade));
+    tailLeft = tapeEnd < 64 ? 0 : (int) std::clamp (need, 0.0, std::max (0.0, (double) kLiveLen - 64.0 - liveSpan));   // 不能寫到把帶子的開頭蓋掉
+    for (int t = 0; t < kTracks; ++t)
+    {
+        auto& s = st[t];
+        const double rate = s.rate * s.pitchRatio;
+        if (eff[t].live && s.fade > 0.0f) s.oldRate += 1.0;   // 淡出到一半：「現在」不再往前走了，換算成同樣的速度
+        else if (eff[t].live && ! s.needsSeek && rate > 1.0001)
+        {   // 讀得比錄得快：再走下去會追過正在寫的尾巴，所以現在就接回窗的開頭
+            s.oldHead = s.head; s.oldRate = rate; s.fPow = false;
+            s.head = s.winStart;
+            s.fade = s.fadeLen = (float) std::max (16.0, 0.015 * sr);
+        }
+        s.lockRel = s.head - s.winStart;
+    }
     view.tapeGen = view.tapeGen.load() + 1;
 }
 
-int Engine::copyTape (std::vector<float>& l, std::vector<float>& r, TapeAnchor& a) const
+int Engine::copyTape (std::vector<float>& l, std::vector<float>& r, TapeAnchor& a, int which) const
 {
-    const long long n = std::min ((long long) liveSpan, liveWritten);
+    const long long len = std::min ((long long) liveSpan, tapeEnd), n = len + std::clamp (liveWritten - tapeEnd, 0LL, (long long) kTapeTail);
+    a.tail = (int) (n - len);
     l.resize ((size_t) std::max (0LL, n)); r.resize (l.size());
     for (long long i = 0; i < n; ++i)
     {
-        const size_t k = (size_t) ((liveWritten - n + i) & (kLiveLen - 1));
-        l[(size_t) i] = liveBuf[0][k]; r[(size_t) i] = liveBuf[1][k];
+        const size_t k = (size_t) ((tapeEnd - len + i) & (kLiveLen - 1));
+        const bool there = tapeEnd - len + i >= tapeFrom[which];
+        l[(size_t) i] = there ? tape[which].ch[0][k] : 0.0f; r[(size_t) i] = there ? tape[which].ch[1][k] : 0.0f;
     }
+    if (liveWritten - tapeEnd > a.tail)   // 尾巴只存前面一段：截斷的地方磨到 0
+        for (int k = 0; k < std::min (kRecFade, a.tail); ++k) { l[(size_t) (n - 1 - k)] *= (float) k / (float) kRecFade; r[(size_t) (n - 1 - k)] *= (float) k / (float) kRecFade; }
     a.sec = lockSec;
     for (int t = 0; t < kTracks; ++t) a.rel[t] = st[t].lockRel;
     return (int) n;
 }
 
-void Engine::setTape (const float* l, const float* r, int n, const TapeAnchor& a)
+void Engine::setTapes (const float* const* l, const float* const* r, int n, const TapeAnchor& a)
 {
     n = std::clamp (n, 0, kLiveUse);
-    std::copy (l, l + n, liveBuf[0].begin());
-    std::copy (r, r + n, liveBuf[1].begin());
+    for (int k = 0; k < kTapes; ++k)
+    {
+        tapeOn[k] = k > 0 && l[k] != nullptr;
+        tapeFrom[k] = 0; view.tapeFrom[k] = 0;
+        if (l[k] != nullptr) { std::copy (l[k], l[k] + n, tape[k].ch[0].get()); std::copy (r[k], r[k] + n, tape[k].ch[1].get()); }
+        else if (k == 0) for (auto& c : tape[k].ch) std::fill (c.get(), c.get() + n, 0.0f);
+    }
+    const int tail = std::clamp (a.tail, 0, std::max (0, n - 64));
     liveWritten = n;
-    liveSpan = std::max (64, n);
+    tapeEnd = n - tail;
+    tailLeft = 0;
+    liveSpan = (double) std::max (64LL, tapeEnd);
     recording = false;
     lockPending = false;
     recFade = kRecFade;
@@ -1089,48 +1820,77 @@ void Engine::setTape (const float* l, const float* r, int n, const TapeAnchor& a
     for (int t = 0; t < kTracks; ++t) { st[t].lockRel = a.rel[t]; st[t].needsSeek = true; }
     for (auto& g : grains) g.active = false;
     const int per = kLiveLen / kLiveCols;   // 畫波形用的那一份也補上
-    for (int c = 0; c * per < n; ++c)
-    {
-        float lo = 1.0f, hi = -1.0f;
-        for (int i = c * per; i < std::min (n, (c + 1) * per); ++i) { const float m = 0.5f * (l[i] + r[i]); lo = std::min (lo, m); hi = std::max (hi, m); }
-        view.liveMn[c & (kLiveCols - 1)] = lo; view.liveMx[c & (kLiveCols - 1)] = hi;
-    }
-    view.liveWritten = n;
+    for (int k = 0; k < kTapes; ++k)
+        for (int c = 0; c * per < n && (l[k] != nullptr || k == 0); ++c)
+        {
+            float lo = 1.0f, hi = -1.0f;
+            for (int i = c * per; i < std::min (n, (c + 1) * per); ++i) { const float m = l[k] != nullptr ? 0.5f * (l[k][i] + r[k][i]) : 0.0f; lo = std::min (lo, m); hi = std::max (hi, m); }
+            view.liveMn[k][c & (kLiveCols - 1)] = lo; view.liveMx[k][c & (kLiveCols - 1)] = hi;
+        }
+    view.liveWritten = tapeEnd;
     view.liveSpan = (float) liveSpan;
     view.liveRec = false;
 }
 
 void Engine::process (const Params& pin, const Transport& tr, float* outL, float* outR, int numSamples,
-                      const float* inL, const float* inR)
+                      const float* inL, const float* inR, const SendIn* sendIn)
 {
     const double bps = tr.bpm / 60.0 / sr;
+    bpmNow = tr.bpm;
     const float* env = hannTable();
 
-    // 軌道在「音檔」和「現場輸入」之間切換
-    for (int t = 0; t < kTracks; ++t)
-        if (pin.track[t].live != liveOn[t])
+    // 哪幾軌有 Nong Send。鎖住的時候不動：拔掉 Send，鎖在手上的那段還在
+    if (recording || pin.recOn)
+        for (int k = 1; k < kTapes; ++k)
         {
-            liveOn[t] = pin.track[t].live;
-            if (liveOn[t])
+            const bool on = sendIn != nullptr && sendIn->l[k - 1] != nullptr;
+            if (on && ! tapeOn[k]) { tapeFrom[k] = liveWritten; view.tapeFrom[k] = liveWritten; tape[k].colLo = 1.0f; tape[k].colHi = -1.0f; }   // 剛接上：之前的都不算
+            tapeOn[k] = on;
+        }
+
+    // 軌道在「音檔」和「現場輸入」之間切換。IN 按著：這一軌有 Send 就聽 Send，沒有就聽 Nong 自己的輸入
+    for (int t = 0; t < kTracks; ++t)
+        if (const int want = ! pin.track[t].live ? -1 : tapeOn[t + 1] ? t + 1 : 0; want != tapeOf[t])
+        {
+            letGo (t, true, true, false);
+            ctlCount = 0;
+            tapeOf[t] = want;
+            if (want >= 0)
             {
                 Source s;
-                s.ch[0] = liveBuf[0].data(); s.ch[1] = liveBuf[1].data();
-                s.length = kLiveLen; s.sampleRate = sr; s.live = true; s.written = &liveWritten;
+                s.ch[0] = tape[want].ch[0].get(); s.ch[1] = tape[want].ch[1].get();
+                s.length = kLiveLen; s.sampleRate = sr; s.live = true; s.written = &liveWritten; s.from = &tapeFrom[want];
                 eff[t] = s;
             }
             else eff[t] = src[t];
             st[t].needsSeek = true;
             st[t].fade = 0.0f;
-            for (auto& g : grains)
-                if (g.track == t) g.active = false;
         }
+    for (int t = 0; t < kTracks; ++t) view.tapeOf[t] = tapeOf[t];
 
     // 錄音帶：長度跟著小節數和速度走（鎖住的時候不動）；鎖住和放開的那一刻把接縫磨掉
     if (pin.recOn) liveSpan = std::clamp ((double) pin.recBars * 240.0 / std::max (20.0, tr.bpm) * sr, 0.05 * sr, (double) kLiveUse);
     if (pin.recOn)
     {
         lockPending = false;
-        if (! recording) { recording = true; recFade = 0; }
+        if (! recording)   // 放開：每條都回到「現在」，正在響的那段淡出
+        {
+            recording = true;
+            recFade = tailLeft > kRecFade ? kRecFade : 0;   // 尾巴還沒寫完就放開 = 緩衝沒斷過，不用淡入
+            tailLeft = 0;
+            const double moved = (double) (liveWritten - tapeEnd);
+            tapeEnd = liveWritten;
+            for (int t = 0; t < kTracks; ++t)
+            {
+                auto& s = st[t];
+                if (! eff[t].live || s.needsSeek) continue;
+                s.oldHead = s.head + s.slip - moved;
+                s.slip = 0.0;
+                s.oldRate = s.rate * s.pitchRatio - 1.0;
+                s.toNow = true;
+            }
+            ctlCount = 0;   // 這個 block 的第一個取樣點就搬
+        }
     }
     else if (recording && ! lockPending)
     {
@@ -1141,8 +1901,21 @@ void Engine::process (const Params& pin, const Transport& tr, float* outL, float
 
     if (tr.jumped)
     {
-        for (auto& s : st) { s.needsSeek = true; s.filtSnap = true; }
-        for (auto& g : grains) g.active = false;
+        // 歌跳了位置：正在響的淡過去，不要硬切（以前會爆一聲）。沒鎖的 Audio In 跟歌的位置無關，完全不動。
+        // 正在響的粒子不砍：它們自己淡完，剛好跟新的一批長起來互補。砍掉的話，loop 每次回頭都會有一個洞
+        for (int t = 0; t < kTracks; ++t)
+        {
+            auto& s = st[t];
+            const bool sounding = ! s.needsSeek;
+            if (sounding && eff[t].live && recording) continue;
+            for (auto& g : grains)
+                if (g.active && g.track == t && ! sounding) g.active = false;
+            const bool busy = sounding && s.cont && s.fade > 0.0f;
+            if (busy) letGo (t, true, false, false);   // 正接到一半又跳：整個混好的聲音一起 10 ms 換掉
+            s.soft = sounding && ! busy;
+            s.needsSeek = true;
+            if (! sounding) s.filtSnap = true;
+        }
 
         // 序列：跳到格線上就馬上打這一格；跳到一格的中間就等下一格
         const double pos = tr.beat / std::max (1.0e-4, (double) pin.seqBeats);
@@ -1151,10 +1924,12 @@ void Engine::process (const Params& pin, const Transport& tr, float* outL, float
         rpActive = false;
         lfoResync = true;
         grainResync = dealResync = true;
+        grainJumped = started;
     }
     const double seqSmooth = 1.0 - std::exp (-1.0 / (0.005 * sr));
 
     const Params& p = mp;   // 迴圈裡用的都是 LFO 推過的參數
+    const float swapStep = 1.0f / (float) swapLen();
     int evNext = 0;
     for (int i = 0; i < numSamples; ++i)
     {
@@ -1167,30 +1942,52 @@ void Engine::process (const Params& pin, const Transport& tr, float* outL, float
             const double bo = tr.beat + (double) i * bps;
             if (std::floor (bo / 4.0) != std::floor ((bo - bps) / 4.0)) { lockTape (sec); lockPending = false; }
         }
-        // 現場輸入先錄進緩衝，這個取樣點馬上就讀得到。鎖住的時候不寫。
-        if (recording)
+        // 現場輸入先錄進緩衝，這個取樣點馬上就讀得到。鎖住的時候不寫（除了剛鎖住時的那一小段尾巴）。
+        if (recording || tailLeft > 0)
         {
-            float a = inL != nullptr ? inL[i] : 0.0f, b = inR != nullptr ? inR[i] : a;
-            if (recFade < kRecFade) { const float f = (float) recFade++ / (float) kRecFade; a *= f; b *= f; }
+            float fIn = 1.0f, fOut = 1.0f;
+            if (recFade < kRecFade) fIn = (float) recFade++ / (float) kRecFade;
+            if (! recording) { if (tailLeft < kRecFade) fOut = (float) tailLeft / (float) kRecFade; --tailLeft; }
             const long long w = liveWritten & (kLiveLen - 1);
-            liveBuf[0][(size_t) w] = a;
-            liveBuf[1][(size_t) w] = b;
-            const float m = 0.5f * (a + b);
-            colLo = std::min (colLo, m); colHi = std::max (colHi, m);
-            ++liveWritten;
-            if ((liveWritten & (kLiveLen / kLiveCols - 1)) == 0)
+            const bool col = ((liveWritten + 1) & (kLiveLen / kLiveCols - 1)) == 0;
+            for (int k = 0; k < kTapes; ++k)
             {
-                const int col = (int) ((liveWritten / (kLiveLen / kLiveCols) - 1) & (kLiveCols - 1));
-                view.liveMn[col] = colLo; view.liveMx[col] = colHi;
-                colLo = 1.0f; colHi = -1.0f;
-                view.liveWritten = liveWritten;
+                if (k > 0 && ! tapeOn[k]) continue;
+                const float* il = k == 0 ? inL : sendIn != nullptr ? sendIn->l[k - 1] : nullptr;
+                const float* ir = k == 0 ? inR : sendIn != nullptr ? sendIn->r[k - 1] : nullptr;
+                float a = il != nullptr ? il[i] : 0.0f, b = ir != nullptr ? ir[i] : a;
+                a *= fIn; b *= fIn; a *= fOut; b *= fOut;
+                auto& tp = tape[k];
+                tp.ch[0][(size_t) w] = a;
+                tp.ch[1][(size_t) w] = b;
+                const float m = 0.5f * (a + b);
+                tp.colLo = std::min (tp.colLo, m); tp.colHi = std::max (tp.colHi, m);
+                if (col)
+                {
+                    const int c = (int) (((liveWritten + 1) / (kLiveLen / kLiveCols) - 1) & (kLiveCols - 1));
+                    view.liveMn[k][c] = tp.colLo; view.liveMx[k][c] = tp.colHi;
+                    tp.colLo = 1.0f; tp.colHi = -1.0f;
+                }
             }
+            ++liveWritten;
+            if (recording) tapeEnd = liveWritten;
+            if (col) view.liveWritten = tapeEnd;
         }
 
         if (ctlCount-- <= 0)
         {
             ctlCount = kCtlEvery - 1;
             applyMods (pin, beat, sec);
+            // 開關粒子、Count 變 0、Speed 停住：連續播和粒子之間對著淡
+            for (int t = 0; t < kTracks; ++t)
+            {
+                auto& s = st[t];
+                const bool c = eff[t].length >= 4 && ! isGrain (p, t) && std::abs (p.track[t].speed) >= 1.0e-4f;
+                if (c != s.cont && ! s.needsSeek) letGo (t, ! c, c && ! p.grainOn, true);
+                s.cont = c;
+            }
+            if (! p.grainOn && wasGrain) { grainTail = swapLen() + 1; for (auto& g : grains) if (g.active && g.cut <= 0) g.cut = swapLen(); }
+            wasGrain = p.grainOn;
             control (p, beat, sec);
             if (p.seqOn)
             {
@@ -1202,10 +1999,19 @@ void Engine::process (const Params& pin, const Transport& tr, float* outL, float
             const double overlap = (double) p.grainSizeMs * 0.001 * sr / std::max (1.0, interval);
             grainGain = 1.0 / std::sqrt (std::max (1.0, overlap * 0.5));
             for (int t = 0; t < kTracks; ++t)
-                if (st[t].needsSeek && eff[t].length >= 4) seek (t, p, sec);
+                if (st[t].needsSeek && eff[t].length >= 4) seek (t, p, sec, beat);
         }
 
         float bus[kTracks][2] = {};
+        auto renderIn = [&] (int t)   // 連續播；剛換過來的前 10 ms 淡入
+        {
+            renderContinuous (t, bus[t]);
+            float& u = st[t].in;
+            if (u >= 1.0f) return;
+            const float g = u * u * (3.0f - 2.0f * u);
+            bus[t][0] *= g; bus[t][1] *= g;
+            u = std::min (1.0f, u + swapStep);
+        };
 
         if (p.grainOn)
         {
@@ -1213,13 +2019,14 @@ void Engine::process (const Params& pin, const Transport& tr, float* outL, float
             {
                 auto& s = st[t];
                 if (eff[t].length < 4) continue;
-                if (p.track[t].count <= 0) { renderContinuous (t, bus[t]); continue; }   // Count 0：這條不切，當連續的底
+                if (p.track[t].count <= 0) { renderIn (t); continue; }   // Count 0：這條不切，當連續的底
                 s.head += eff[t].live && recording ? s.rate - 1.0 : s.rate;
                 if (s.head < s.winStart || s.head >= s.winStart + s.winLen)
                 {
-                    double rel = std::fmod (s.head - s.winStart, s.winLen);
-                    if (rel < 0.0) rel += s.winLen;
-                    s.head = s.winStart + rel;
+                    const double e = s.winStart + s.winLen, over = s.head - e, old = s.head + s.slip;
+                    s.head = wrapIn (t, s.head);
+                    turnGen (t, p, old, false);
+                    if (s.coh > 0.5f && over >= 0.0 && over <= 2.0 * s.rate) { const auto& q = loopSeam (t, p); s.slip = q.slip; s.genRho = q.rho; }
                 }
             }
 
@@ -1232,14 +2039,47 @@ void Engine::process (const Params& pin, const Transport& tr, float* outL, float
                 lastGrainK = k;
                 // 時間抖動：這一格不在格線上出，往後等一段（照 Seed 和格數抽，重播一樣）
                 if (p.grainJitter > 0.001f) { grainWaitK = k; grainWaitAt = 0.97 * (double) (p.grainJitter * hash01 (p.seed, k, 7)); grainWaiting = true; }
-                else { grainWaiting = false; spawnGrain (p, k); }
+                else
+                {
+                    grainWaiting = false;
+                    const int before = lastGrain;
+                    spawnGrain (p, k);
+                    if (grainJumped && before >= 0 && lastGrain >= 0 && before != lastGrain)
+                    {
+                        // 跳到一格的中間（loop 回頭都是這樣，因為引擎提前一個視窗算）：這一格的粒子剛剛已經出過了，
+                        // 接著它往下走、內容換成新位置的，不要再疊一顆（會大聲一下）
+                        auto& o = grains[(size_t) before]; auto& nu = grains[(size_t) lastGrain];
+                        const double el = (g - (double) k) * (p.grainSync ? (double) p.grainBeats / bps : sr / std::max (0.01, (double) p.grainHz));
+                        if (o.active && o.track == nu.track && o.age < nu.len && std::abs ((double) o.age - el) < 64.0)
+                        {
+                            if (! nu.loop) { nu.active = false; lastGrain = before; }   // 沒鎖的 Audio In 跟歌的位置無關：原本那顆就是對的
+                            else
+                            {
+                                nu.age = o.age; nu.alt = o.pos;
+                                nu.xf = nu.xfLen = std::max (16, (int) (0.01 * sr)); nu.xPow = true; nu.xInK = 1.0f; nu.xRho = 0.0f;
+                                o.active = false;
+                            }
+                        }
+                    }
+                }
+                grainJumped = false;
             }
             if (grainWaiting && g - (double) grainWaitK >= grainWaitAt) { grainWaiting = false; spawnGrain (p, grainWaitK); }
+        }
+        else
+        {
+            for (int t = 0; t < kTracks; ++t)
+                if (eff[t].length >= 4) renderIn (t);
+        }
 
+        if (p.grainOn || grainTail > 0)
+        {
+            if (grainTail > 0) --grainTail;
+            float wg[kTracks][3] = {};   // 這一批、上一批、更早的，各疊了多少
             for (auto& gr : grains)
             {
                 if (! gr.active) continue;
-                const auto& so = eff[gr.track];
+                const auto& so = gr.src;
                 float w;
                 if (gr.atk == 0.5f && gr.rel == 0.5f) w = env[(int) ((long long) gr.age * kEnvSize / gr.len)];
                 else
@@ -1249,7 +2089,21 @@ void Engine::process (const Params& pin, const Transport& tr, float* outL, float
                     else if (u > 1.0f - gr.rel) w = env[std::min (kEnvSize - 1, (int) ((0.5f + 0.5f * (u - (1.0f - gr.rel)) / gr.rel) * (float) kEnvSize))];
                     else w = 1.0f;
                 }
-                float l = read (so, 0, gr.pos), r = read (so, 1, gr.pos);
+                float l, r;
+                if (! gr.loop || gr.calm > 0 || (so.live && recording)) { --gr.calm; l = read (so, 0, gr.pos); r = read (so, 1, gr.pos); }
+                else
+                {
+                    if (gr.xf == 0) { turnGrain (gr, p); if (gr.xf == 0) gr.calm = calmRun (gr); }
+                    l = readOn (so, 0, gr.pos); r = readOn (so, 1, gr.pos);
+                    if (gr.xf > 0)
+                    {
+                        float gi, go;
+                        fadeGains ((float) gr.xf / (float) gr.xfLen, gr.xPow, gr.xInK, gr.xRho, gi, go);
+                        l = l * gi + readOn (so, 0, gr.alt) * go;
+                        r = r * gi + readOn (so, 1, gr.alt) * go;
+                        gr.alt += gr.rate; --gr.xf;
+                    }
+                }
                 if (gr.fType > 0)
                 {
                     // 每顆粒子自己的濾波器；頻率可以跟著這顆的包絡開合（每 16 個取樣點更新一次）
@@ -1265,33 +2119,42 @@ void Engine::process (const Params& pin, const Transport& tr, float* outL, float
                     }
                 }
                 w *= gr.amp;
+                if (gr.cut > 0) { w *= (float) gr.cut / (float) std::max (16, (int) (0.01 * sr)); if (--gr.cut == 0) gr.active = false; }
                 const float m = 0.5f * (l + r);
                 l = (l + (m - l) * gr.mono) * gr.gl;
                 r = (r + (m - r) * gr.mono) * gr.gr;
                 bus[gr.track][0] += l * w;
                 bus[gr.track][1] += r * w;
+                wg[gr.track][std::clamp ((int) (st[gr.track].gen - gr.gen), 0, 2)] += w;
                 gr.pos += gr.rate;
                 if (++gr.age >= gr.len) gr.active = false;
             }
-        }
-        else
-        {
+            // 粒子整齊疊在一起時，前後兩批各自是「振幅相加」，兩批之間卻不相干，中間會凹 3 dB：補回來
             for (int t = 0; t < kTracks; ++t)
-                if (eff[t].length >= 4) renderContinuous (t, bus[t]);
+                if (st[t].coh > 0.0f && wg[t][1] + wg[t][2] > 0.0f)
+                {
+                    const float a = wg[t][0], b = wg[t][1], c = wg[t][2], e = a * a + b * b + c * c + 2.0f * st[t].genRho * a * b;
+                    const float g = 1.0f + ((a + b + c) / std::sqrt (std::max (1.0e-12f, e)) - 1.0f) * st[t].coh;
+                    bus[t][0] *= g; bus[t][1] *= g;
+                }
         }
+        for (int t = 0; t < kTracks; ++t)
+            if (tail[t].left > 0) renderTail (t, bus[t]);
 
         for (int t = 0; t < kTracks; ++t)
         {
             auto& s = st[t];
             const auto& tp = p.track[t];
-            if (tp.fxType > 0) fx[t].process (tp.fxType, tp.fxAmt, tp.fxMix, bus[t][0], bus[t][1]);   // 先把頻譜撐開，再濾、再進發牌
-            for (int c = 0; c < 2 && s.stages > 0; ++c)
+            lvl[t].process (tp.level, tp.levelAmt, eff[t].live && recording ? 12.0f : 30.0f, bus[t][0], bus[t][1]);   // 最前面：後面每一段吃到的音量才穩
+            fx[t].process (tp.fxType, tp.fxAmt, tp.fxMix, bus[t][0], bus[t][1]);   // 先把頻譜撐開，再濾、再進發牌
+            const float dry[2] = { bus[t][0], bus[t][1] };
+            auto filt = [] (float in, const Biquad* bq, double (*zz)[2], int stages)
             {
-                double x = bus[t][c];
-                for (int k = 0; k < s.stages; ++k)
+                double x = in;
+                for (int k = 0; k < stages; ++k)
                 {
-                    const auto& q = s.bq[k];
-                    double* z = s.z[c][k];
+                    const auto& q = bq[k];
+                    double* z = zz[k];
                     const double y = q.b0 * x + z[0];
                     z[0] = q.b1 * x - q.a1 * y + z[1];
                     z[1] = q.b2 * x - q.a2 * y;
@@ -1299,10 +2162,21 @@ void Engine::process (const Params& pin, const Transport& tr, float* outL, float
                 }
                 if (! std::isfinite (x))   // 濾波器算爆了：清掉重來，不要讓壞值一路流到輸出
                 {
-                    for (auto& z : s.z[c]) z[0] = z[1] = 0.0;
+                    for (int k = 0; k < kMaxStages; ++k) zz[k][0] = zz[k][1] = 0.0;
                     x = 0.0;
                 }
-                bus[t][c] = (float) x;
+                return (float) x;
+            };
+            for (int c = 0; c < 2 && s.stages > 0; ++c) bus[t][c] = filt (dry[c], s.bq, s.z[c], s.stages);
+            if (s.filtX > 0.0f)   // 剛換種類：舊的那一組淡出
+            {
+                const float g = s.filtX * s.filtX * (3.0f - 2.0f * s.filtX);
+                for (int c = 0; c < 2; ++c)
+                {
+                    const float o = s.stagesOld > 0 ? filt (dry[c], s.bqOld, s.zOld[c], s.stagesOld) : dry[c];
+                    bus[t][c] += (o - bus[t][c]) * g;
+                }
+                s.filtX -= swapStep;
             }
             const float g = tp.mute ? 0.0f : tp.gain;
             const float tl = g * (float) (std::cos ((tp.pan + 1.0f) * kPi / 4.0) * std::sqrt (2.0));
@@ -1402,11 +2276,40 @@ void Engine::process (const Params& pin, const Transport& tr, float* outL, float
             if (rpActive && ! midiRp) { rpActive = false; rpFade = 0.0f; }
             midiStep = -1;
         }
-        const float gate = (float) (1.0 - seqMix * (double) p.seqDepth * (1.0 - envLvl));
+        float gate = (float) (1.0 - seqMix * (double) p.seqDepth * (1.0 - envLvl));
+        // Mix：序列整個的乾濕。關掉序列時等它淡完才放回 1；用 MIDI 按住的重複在序列關著時照樣聽得到
+        if (p.seqOn || seqMix < 0.002)
+        {
+            const double want = p.seqOn ? (double) p.seqWet : 1.0;
+            const bool still = seqMix < 0.002 && ! rpActive && rpFade >= 1.0f && mLP <= 0.0 && mHP <= 0.0 && mBT <= 0.0 && mSR <= 0.0;   // 現在乾的濕的一樣：直接到位
+            wetZ += (want - wetZ) * (still ? 1.0 : seqSmooth);
+            if (std::abs (want - wetZ) < 1.0e-4) wetZ = want;
+        }
 
-        float x[2] = { ola[0][(size_t) olaPos], ola[1][(size_t) olaPos] };
-        if (p.seqOn || rpActive || rpFade < 1.0f || mLP > 0.0 || mHP > 0.0 || mBT > 0.0 || mSR > 0.0) glitch (x, p);
+        float xs[kTracks + 1][2] = {};
+        bool use[kTracks + 1] = {};
+        float* x = xs[kTracks];
+        x[0] = ola[0][(size_t) olaPos]; x[1] = ola[1][(size_t) olaPos];
+        use[kTracks] = true;
+        for (int t = 0; t < kTracks; ++t)
+        {
+            if (sendDrain[t] <= 0) continue;
+            --sendDrain[t];
+            use[t] = true;
+            for (int c = 0; c < 2; ++c) { float& o = trkOla[t][c][(size_t) olaPos]; xs[t][c] = o; o = 0.0f; }
+        }
+        const bool part = wetZ < 1.0;
+        float dry[kTracks + 1][2];
+        if (part) std::memcpy (dry, xs, sizeof (xs));
+        if (p.seqOn || rpActive || rpFade < 1.0f || mLP > 0.0 || mHP > 0.0 || mBT > 0.0 || mSR > 0.0) glitch (xs, use, p);
+        if (part)
+        {   // 直線混：濕的那邊多半就是乾的乘上閘門，用等音量的混法中間反而會變大聲
+            for (int n = 0; n <= kTracks; ++n)
+                for (int c = 0; c < 2; ++c) xs[n][c] = dry[n][c] + (float) wetZ * (xs[n][c] * gate - dry[n][c]);
+            gate = 1.0f;
+        }
         float yl = x[0] * p.master * gate, yr = x[1] * p.master * gate;
+        if (float w[2]; sends (p, xs, use, gate, bps, w)) { yl += w[0] * p.master; yr += w[1] * p.master; }   // 尾巴不過閘門：格子關了還在響
         if (! std::isfinite (yl) || ! std::isfinite (yr)) yl = yr = 0.0f;
         outPk = std::max (outPk, std::max (std::abs (yl), std::abs (yr)));
         outL[i] = softClip (yl);
@@ -1415,6 +2318,9 @@ void Engine::process (const Params& pin, const Transport& tr, float* outL, float
         ola[1][(size_t) olaPos] = 0.0f;
         olaPos = (olaPos + 1) % kFFT;
     }
+    started = started || numSamples > 0;
+    for (int t = 0; t < kTracks; ++t) view.levelDb[t] = lvl[t].shownDb();
+    for (auto& s : st) s.srcHold = std::max (0, s.srcHold - numSamples);
     view.seqEnv = (float) envLvl;
     view.liveRec = recording;
     view.liveWait = lockPending;

@@ -329,4 +329,38 @@ private:
     bool armed = true;
     double ap[2][2][4][4] = {}, qDelay[2] = {}, phase = 0.0;
 };
+
+// 換種類時舊的那一種再跑 10 ms，跟新的對著淡，不會爆一聲。沒在換的時候 = 直接就是 TrackFx。
+struct TrackFxSwap
+{
+    void prepare (double sampleRate) noexcept { now.prepare (sampleRate); old.prepare (sampleRate); step = 1.0f / (float) std::max (16.0, 0.010 * sampleRate); reset(); }
+    void reset() noexcept { now.reset(); old.reset(); type = oldType = 0; x = 0.0f; fresh = true; }
+
+    void process (int t, float amt, float mix, float& l, float& r) noexcept
+    {
+        if (t < 0 || t > 6) t = 0;
+        if (t != type && x <= 0.0f)   // 上一次還沒淡完就再等一下（最多 10 ms）
+        {
+            if (! fresh) { old = now; oldType = type; oldAmt = lastAmt; oldMix = lastMix; x = 1.0f; }
+            now.reset();
+            type = t;
+        }
+        fresh = false;
+        lastAmt = amt; lastMix = mix;
+        if (type == 0 && x <= 0.0f) return;   // 關著：一個位元都不碰
+        float ol = l, orr = r;
+        if (type > 0) now.process (type, amt, mix, l, r);
+        if (x <= 0.0f) return;
+        if (oldType > 0) old.process (oldType, oldAmt, oldMix, ol, orr);
+        const float g = x * x * (3.0f - 2.0f * x);
+        l += (ol - l) * g; r += (orr - r) * g;
+        x -= step;
+    }
+
+private:
+    TrackFx now, old;
+    int type = 0, oldType = 0;
+    float lastAmt = 0.0f, lastMix = 0.0f, oldAmt = 0.0f, oldMix = 0.0f, x = 0.0f, step = 0.002f;
+    bool fresh = true;
+};
 }

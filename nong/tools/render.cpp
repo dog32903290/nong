@@ -33,7 +33,8 @@ int main (int argc, char** argv)
     engine.prepare (sr);
     nong::Params p;
     p.track[0].phase = 0.0f; p.track[1].phase = 0.5f; p.track[2].phase = 0.25f; p.track[3].phase = 0.75f;
-    juce::AudioBuffer<float> bufs[nong::kTracks], liveIn;
+    juce::AudioBuffer<float> bufs[nong::kTracks], liveIn, sendIn[nong::kTracks];
+    double sendOn[nong::kTracks] = {}, sendOff[nong::kTracks] = { 1e9, 1e9, 1e9, 1e9 };
     double jumpAt = -1.0, jumpBy = 0.0, songOff = 0.0;
     double lockAt = -1.0, holdAt[nong::kLfos] = { -1.0, -1.0, -1.0, -1.0 };
 
@@ -68,6 +69,16 @@ int main (int argc, char** argv)
             r->read (&liveIn, 0, (int) r->lengthInSamples, 0, true, true);
             if (r->numChannels == 1) liveIn.copyFrom (1, 0, liveIn, 0, 0, liveIn.getNumSamples());
         }
+        else if (key.startsWith ("send") && key.length() == 5)   // send1=檔：Nong Send 送進第 1 軌的聲音
+        {
+            std::unique_ptr<juce::AudioFormatReader> r (fm.createReaderFor (juce::File::getCurrentWorkingDirectory().getChildFile (val)));
+            if (r == nullptr) { std::printf ("cannot read %s\n", val.toRawUTF8()); return 1; }
+            sendIn[t].setSize (2, (int) r->lengthInSamples);
+            r->read (&sendIn[t], 0, (int) r->lengthInSamples, 0, true, true);
+            if (r->numChannels == 1) sendIn[t].copyFrom (1, 0, sendIn[t], 0, 0, sendIn[t].getNumSamples());
+        }
+        else if (key.startsWith ("sendon"))  sendOn[t] = val.getDoubleValue();    // 第幾秒插上、拔掉
+        else if (key.startsWith ("sendoff")) sendOff[t] = val.getDoubleValue();
         else if (perTrack && key[0] == 'i') p.track[t].live = v > 0.5f;
         else if (perTrack && key[0] == 'p') p.track[t].phase = v;
         else if (perTrack && key[0] == 'c') p.track[t].count = (int) v;
@@ -78,7 +89,16 @@ int main (int argc, char** argv)
         else if (perTrack && key[0] == 'g') p.track[t].gain = v;
         else if (perTrack && key[0] == 'x') p.track[t].fxType = (int) v;       // x1=效果器種類 e1=Amount w1=Mix
         else if (perTrack && key[0] == 'e') p.track[t].fxAmt = v;
+        else if (perTrack && key[0] == 'r') p.track[t].retrigBeats = v;          // r1=每幾拍重播（負的 = 用 k1 毫秒）
+        else if (perTrack && key[0] == 'k') p.track[t].retrigMs = v;
+        else if (perTrack && key[0] == 'u') p.track[t].cuePos = v;               // u1=cue 在檔的哪裡（0..1） z1=歌的第幾秒按的
+        else if (perTrack && key[0] == 'z') p.track[t].cueAt = v;
         else if (perTrack && key[0] == 'w') p.track[t].fxMix = v;
+        else if (perTrack && key[0] == 'a') { p.track[t].level = v > 0.0f; p.track[t].levelAmt = v; }   // a1=壓平推多少（0..1）
+        else if (perTrack && key[0] == 'b') { p.track[t].dlyBeats = v > 0.0f ? v : 0.0f; if (v < 0.0f) p.track[t].dlyMs = -v; }   // b1=延遲幾拍（負的 = 毫秒） t1=回授 o1=延遲 Mix j1=空間 Mix
+        else if (perTrack && key[0] == 't') p.track[t].dlyFb = v;
+        else if (perTrack && key[0] == 'o') p.track[t].dlyMix = v;
+        else if (perTrack && key[0] == 'j') p.track[t].revMix = v;
         else if (perTrack && key[0] == 'y') p.track[t].filtType = (int) v;
         else if (perTrack && key[0] == 'h') p.track[t].filtFreq = v;
         else if (perTrack && key[0] == 'q') p.track[t].filtQ = v;
@@ -109,6 +129,8 @@ int main (int argc, char** argv)
         else if (key == "quant")   p.recQuant = v > 0.5f;         // 鎖的時候等小節線
         else if (key == "lock")    lockAt = v;                 // 從這一秒開始鎖住錄音帶
         else if (key == "jump")    { jumpAt = v; jumpBy = val.fromFirstOccurrenceOf (",", false, false).getDoubleValue(); }   // jump=秒,跳多少秒：模擬 Live 跳位置
+        else if (key == "rdecay")  p.revDecay = v;
+        else if (key == "rtone")   p.revTone = v;
         else if (key == "seq")     p.seqOn = v > 0.5f;
         else if (key == "sbeats")  p.seqBeats = v;
         else if (key == "slen")    p.seqLen = (int) v;
@@ -137,6 +159,16 @@ int main (int argc, char** argv)
         else if (key == "gshape")  p.grainShape = v;             // 粒子包絡的最高點
         else if (key == "gprnd")   p.grainPitchRnd = v;          // 每顆粒子音高隨機（半音）
         else if (key == "gscale")  p.grainScale = (int) v;       // 吸到哪種音階
+        // 會動的球：spin1=0.5（針的幾倍） roam= pull=（Interplay） kick= lines=0..5 back=幾拍回家（0 = 不回家） solo1=1 swet=序列乾濕
+        else if (key.startsWith ("spin") && key.length() == 5) p.track[t].spin = v;
+        else if (key.startsWith ("solo") && key.length() == 5) p.track[t].solo = v > 0.5f;
+        else if (key.startsWith ("mute") && key.length() == 5) p.track[t].mute = v > 0.5f;
+        else if (key == "roam")    p.dealRoam = v;
+        else if (key == "pull")    p.dealPull = v;
+        else if (key == "kick")    p.dealKick = v;
+        else if (key == "lines")   nong::linePattern ((int) v, p.dealLine);
+        else if (key == "back")    p.dealBack = v;
+        else if (key == "swet")    p.seqWet = v;
         else if (key == "listen")  p.dealListen = v;
         else if (key == "cross")   p.dealCross = v;
         else if (key == "drift")   p.dealDrift = v;
@@ -181,8 +213,11 @@ int main (int argc, char** argv)
         tr.beat = tr.seconds * bpm / 60.0;
         p.recOn = lockAt < 0.0 || n / sr < lockAt;
         for (int l = 0; l < nong::kLfos; ++l) p.lfo[l].hold = holdAt[l] >= 0.0 && n / sr >= holdAt[l];
+        nong::Engine::SendIn si;
+        for (int t = 0; t < nong::kTracks; ++t)
+            if (n + len <= sendIn[t].getNumSamples() && n / sr >= sendOn[t] && n / sr < sendOff[t]) { si.l[t] = sendIn[t].getReadPointer (0, n); si.r[t] = sendIn[t].getReadPointer (1, n); }
         engine.process (p, tr, out.getWritePointer (0, n), out.getWritePointer (1, n), len,
-                        liveIn.getReadPointer (0, n), liveIn.getReadPointer (1, n));
+                        liveIn.getReadPointer (0, n), liveIn.getReadPointer (1, n), &si);
         tr.jumped = false;
     }
 
